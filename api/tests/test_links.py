@@ -12,7 +12,7 @@ from sqlalchemy.pool import StaticPool
 from app.config import Settings
 from app.db import get_db
 from app.main import create_app
-from app.models import Change, Job, Link, Report, Snapshot
+from app.models import Change, Job, Link, Report, RiskCheck, Snapshot
 from app.rate_limit import InMemoryRateLimiter, get_client_ip
 from app.security import CODE_ALPHABET, CODE_LENGTH, generate_code, hash_owner_token
 
@@ -32,6 +32,7 @@ def _make_test_client(
         Link.__table__,
         Snapshot.__table__,
         Change.__table__,
+        RiskCheck.__table__,
         Report.__table__,
         Job.__table__,
     ):
@@ -270,16 +271,22 @@ def test_rate_limit_respects_xff_only_when_proxy_trusted() -> None:
     )
     client, _ = _make_test_client(settings=settings, rate_limiter=limiter)
     # Peer is "testclient" (not 127.0.0.1), so XFF is still ignored.
-    assert client.post(
-        "/api/links",
-        json={"url": "https://example.com/1"},
-        headers={"X-Forwarded-For": "198.51.100.1"},
-    ).status_code == 201
-    assert client.post(
-        "/api/links",
-        json={"url": "https://example.com/2"},
-        headers={"X-Forwarded-For": "198.51.100.2"},
-    ).status_code == 429
+    assert (
+        client.post(
+            "/api/links",
+            json={"url": "https://example.com/1"},
+            headers={"X-Forwarded-For": "198.51.100.1"},
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/api/links",
+            json={"url": "https://example.com/2"},
+            headers={"X-Forwarded-For": "198.51.100.2"},
+        ).status_code
+        == 429
+    )
 
     # Direct verification of trusted proxy extraction when peer IP is trusted.
     class _Client:

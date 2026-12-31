@@ -37,6 +37,7 @@ EXPECTED_TABLES: dict[str, set[str]] = {
         "after_excerpt",
         "importance",
         "confirmed",
+        "dismissed",
     },
     "risk_checks": {
         "id",
@@ -81,6 +82,6 @@ def test_alembic_has_single_head_revision() -> None:
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
     assert len(heads) == 1
-    assert heads[0] == "0006_report_change_id"
+    assert heads[0] == "0007_change_dismissed_flag"
     for rev in script.walk_revisions():
         assert len(rev.revision) <= 32, f"Revision ID exceeds VARCHAR(32): {rev.revision}"

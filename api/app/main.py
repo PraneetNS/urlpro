@@ -1,3 +1,4 @@
+import hmac
 from collections.abc import Callable
 from datetime import datetime
 from typing import Annotated
@@ -12,12 +13,14 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.db import check_db_connection, get_db
-from app.models import Change, Job, Link, Report, Snapshot
+from app.models import Change, Job, Link, Report, RiskCheck, Snapshot
 from app.notice import (
-    NOTICE_WORTHY_KINDS,
     NoticeChangeItem,
+    cap_excerpt_pair,
+    compute_net_notice_changes,
     is_notice_worthy,
     render_change_notice_html,
+    render_risk_warning_html,
 )
 from app.rate_limit import InMemoryRateLimiter, get_client_ip
 from app.security import (
@@ -60,6 +63,12 @@ class ChangeItemResponse(BaseModel):
     notice_worthy: bool
 
 
+class RiskSummaryResponse(BaseModel):
+    level: str  # low | caution | high (never "safe")
+    reasons: list[str]
+    checked_at: datetime
+
+
 class LinkPreviewResponse(BaseModel):
     code: str
     target_url: str
@@ -72,6 +81,7 @@ class LinkPreviewResponse(BaseModel):
     first_seen_at: datetime | None
     last_checked_at: datetime | None
     notice_worthy: bool
+    risk: RiskSummaryResponse | None = None
     changes: list[ChangeItemResponse]
 
 
@@ -87,25 +97,48 @@ class CreateReportResponse(BaseModel):
     change_id: int | None
 
 
-def _extract_owner_token(
+class AdminReportItem(BaseModel):
+    id: int
+    link_code: str
+    target_url: str
+    link_status: str
+    change_id: int | None
+    change_kind: str | None
+    change_before_excerpt: str | None
+    change_after_excerpt: str | None
+    change_dismissed: bool | None
+    reason: str
+    created_at: datetime
+    resolved: bool
+
+
+def _extract_bearer_token(
     authorization: str | None,
-    x_owner_token: str | None,
+    fallback_header: str | None = None,
 ) -> str | None:
     if authorization:
         scheme, _, value = authorization.partition(" ")
         if scheme.lower() == "bearer" and value.strip():
             return value.strip()
-    if x_owner_token and x_owner_token.strip():
-        return x_owner_token.strip()
+    if fallback_header and fallback_header.strip():
+        return fallback_header.strip()
     return None
 
 
 def _load_confirmed_changes(db: Session, link_id: int) -> list[NoticeChangeItem]:
-    rows = db.execute(
-        select(Change)
-        .where(Change.link_id == link_id, Change.confirmed.is_(True))
-        .order_by(Change.id.desc())
-    ).scalars().all()
+    rows = (
+        db.execute(
+            select(Change)
+            .where(
+                Change.link_id == link_id,
+                Change.confirmed.is_(True),
+                Change.dismissed.is_(False),
+            )
+            .order_by(Change.id.desc())
+        )
+        .scalars()
+        .all()
+    )
     if not rows:
         return []
 
@@ -114,18 +147,32 @@ def _load_confirmed_changes(db: Session, link_id: int) -> list[NoticeChangeItem]
         s.id: s
         for s in db.execute(select(Snapshot).where(Snapshot.id.in_(snap_ids))).scalars().all()
     }
-    return [
-        NoticeChangeItem(
-            id=r.id,
-            kind=r.kind,
-            before_excerpt=r.before_excerpt,
-            after_excerpt=r.after_excerpt,
-            importance=r.importance,
-            from_fetched_at=snaps[r.from_snapshot].fetched_at if r.from_snapshot in snaps else None,
-            to_fetched_at=snaps[r.to_snapshot].fetched_at if r.to_snapshot in snaps else None,
+    items: list[NoticeChangeItem] = []
+    for r in rows:
+        b_ex, a_ex = cap_excerpt_pair(r.before_excerpt, r.after_excerpt)
+        items.append(
+            NoticeChangeItem(
+                id=r.id,
+                kind=r.kind,
+                before_excerpt=b_ex,
+                after_excerpt=a_ex,
+                importance=r.importance,
+                from_fetched_at=(
+                    snaps[r.from_snapshot].fetched_at if r.from_snapshot in snaps else None
+                ),
+                to_fetched_at=snaps[r.to_snapshot].fetched_at if r.to_snapshot in snaps else None,
+            )
         )
-        for r in rows
-    ]
+    return items
+
+
+def _load_latest_risk(db: Session, link_id: int) -> RiskCheck | None:
+    return db.execute(
+        select(RiskCheck)
+        .where(RiskCheck.link_id == link_id)
+        .order_by(RiskCheck.checked_at.desc(), RiskCheck.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
 
 
 def create_app(
@@ -149,6 +196,19 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    def require_admin(authorization: Annotated[str | None, Header()] = None) -> None:
+        if not cfg.admin_token:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Admin access is not configured.",
+            )
+        token = _extract_bearer_token(authorization)
+        if not token or not hmac.compare_digest(token, cfg.admin_token):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Valid admin credentials required.",
+            )
 
     @app.get("/health", tags=["system"])
     def health(db: Annotated[Session, Depends(get_db)]) -> JSONResponse:
@@ -199,9 +259,7 @@ def create_app(
         skip_reason = detect_sensitive_url_reason(target_url)
         warnings: list[str] = []
         if skip_reason is not None:
-            warnings.append(
-                f"{skip_reason} Receipts will not fetch or snapshot this link."
-            )
+            warnings.append(f"{skip_reason} Receipts will not fetch or snapshot this link.")
 
         owner_token = generate_owner_token()
         owner_token_hash = hash_owner_token(owner_token)
@@ -274,11 +332,15 @@ def create_app(
                 detail="This link has been deleted.",
             )
 
-        accepted_snaps = db.execute(
-            select(Snapshot)
-            .where(Snapshot.link_id == link.id, Snapshot.is_candidate.is_(False))
-            .order_by(Snapshot.fetched_at.asc(), Snapshot.id.asc())
-        ).scalars().all()
+        accepted_snaps = (
+            db.execute(
+                select(Snapshot)
+                .where(Snapshot.link_id == link.id, Snapshot.is_candidate.is_(False))
+                .order_by(Snapshot.fetched_at.asc(), Snapshot.id.asc())
+            )
+            .scalars()
+            .all()
+        )
 
         first_seen_at = accepted_snaps[0].fetched_at if accepted_snaps else None
         last_checked_at = accepted_snaps[-1].fetched_at if accepted_snaps else None
@@ -286,6 +348,7 @@ def create_app(
 
         confirmed_changes = _load_confirmed_changes(db, link.id)
         notice_worthy = any(is_notice_worthy(c.kind) for c in confirmed_changes)
+        latest_risk = _load_latest_risk(db, link.id)
 
         if link.status == "blocked":
             state = "blocked"
@@ -312,6 +375,15 @@ def create_app(
             first_seen_at=first_seen_at,
             last_checked_at=last_checked_at,
             notice_worthy=notice_worthy,
+            risk=(
+                RiskSummaryResponse(
+                    level=latest_risk.level,
+                    reasons=[str(r) for r in (latest_risk.reasons or [])],
+                    checked_at=latest_risk.checked_at,
+                )
+                if latest_risk is not None
+                else None
+            ),
             changes=[
                 ChangeItemResponse(
                     id=c.id,
@@ -400,7 +472,7 @@ def create_app(
         authorization: Annotated[str | None, Header()] = None,
         x_owner_token: Annotated[str | None, Header()] = None,
     ) -> DeleteLinkResponse:
-        token = _extract_owner_token(authorization, x_owner_token)
+        token = _extract_bearer_token(authorization, x_owner_token)
         if not token:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -425,6 +497,125 @@ def create_app(
             db.commit()
 
         return DeleteLinkResponse(code=link.code, status=link.status)
+
+    # --- Protected Admin API (no default password) ---
+
+    @app.get(
+        "/api/admin/reports",
+        response_model=list[AdminReportItem],
+        dependencies=[Depends(require_admin)],
+        tags=["admin"],
+    )
+    def admin_list_reports(
+        db: Annotated[Session, Depends(get_db)],
+        include_resolved: bool = False,
+    ) -> list[AdminReportItem]:
+        stmt = select(Report).order_by(Report.created_at.desc(), Report.id.desc())
+        if not include_resolved:
+            stmt = stmt.where(Report.resolved.is_(False))
+        reports = db.execute(stmt).scalars().all()
+        if not reports:
+            return []
+
+        link_ids = {r.link_id for r in reports}
+        links = {
+            lnk.id: lnk
+            for lnk in db.execute(select(Link).where(Link.id.in_(link_ids))).scalars().all()
+        }
+        change_ids = {r.change_id for r in reports if r.change_id is not None}
+        changes = (
+            {
+                ch.id: ch
+                for ch in db.execute(select(Change).where(Change.id.in_(change_ids)))
+                .scalars()
+                .all()
+            }
+            if change_ids
+            else {}
+        )
+
+        items: list[AdminReportItem] = []
+        for rep in reports:
+            lnk = links.get(rep.link_id)
+            if lnk is None:
+                continue
+            ch = changes.get(rep.change_id) if rep.change_id is not None else None
+            b_ex, a_ex = (
+                cap_excerpt_pair(ch.before_excerpt, ch.after_excerpt) if ch else (None, None)
+            )
+            items.append(
+                AdminReportItem(
+                    id=rep.id,
+                    link_code=lnk.code,
+                    target_url=lnk.target_url,
+                    link_status=lnk.status,
+                    change_id=rep.change_id,
+                    change_kind=ch.kind if ch else None,
+                    change_before_excerpt=b_ex,
+                    change_after_excerpt=a_ex,
+                    change_dismissed=ch.dismissed if ch else None,
+                    reason=rep.reason,
+                    created_at=rep.created_at,
+                    resolved=rep.resolved,
+                )
+            )
+        return items
+
+    @app.post(
+        "/api/admin/links/{code}/block",
+        dependencies=[Depends(require_admin)],
+        tags=["admin"],
+    )
+    def admin_block_link(
+        code: str,
+        db: Annotated[Session, Depends(get_db)],
+    ) -> dict[str, str]:
+        link = db.execute(select(Link).where(Link.code == code)).scalar_one_or_none()
+        if link is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Link not found.")
+
+        link.status = "blocked"
+        link.next_check_at = None
+        for rep in db.execute(select(Report).where(Report.link_id == link.id)).scalars().all():
+            rep.resolved = True
+        db.commit()
+        return {"code": link.code, "status": link.status}
+
+    @app.post(
+        "/api/admin/changes/{change_id}/dismiss",
+        dependencies=[Depends(require_admin)],
+        tags=["admin"],
+    )
+    def admin_dismiss_change(
+        change_id: int,
+        db: Annotated[Session, Depends(get_db)],
+    ) -> dict[str, object]:
+        change = db.execute(select(Change).where(Change.id == change_id)).scalar_one_or_none()
+        if change is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Change not found.")
+
+        change.dismissed = True
+        for rep in db.execute(select(Report).where(Report.change_id == change_id)).scalars().all():
+            rep.resolved = True
+        db.commit()
+        return {"id": change.id, "dismissed": True}
+
+    @app.post(
+        "/api/admin/reports/{report_id}/resolve",
+        dependencies=[Depends(require_admin)],
+        tags=["admin"],
+    )
+    def admin_resolve_report(
+        report_id: int,
+        db: Annotated[Session, Depends(get_db)],
+    ) -> dict[str, object]:
+        report = db.execute(select(Report).where(Report.id == report_id)).scalar_one_or_none()
+        if report is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found.")
+
+        report.resolved = True
+        db.commit()
+        return {"id": report.id, "resolved": True}
 
     @app.get("/{code}", tags=["redirects"])
     def redirect_link(
@@ -452,21 +643,17 @@ def create_app(
                 detail="This link is no longer available.",
             )
 
-        confirmed_changes = _load_confirmed_changes(db, link.id)
-        notice_changes = [c for c in confirmed_changes if c.kind in NOTICE_WORTHY_KINDS]
-        if notice_changes:
-            latest_snap = db.execute(
-                select(Snapshot)
-                .where(Snapshot.link_id == link.id, Snapshot.is_candidate.is_(False))
-                .order_by(Snapshot.fetched_at.desc(), Snapshot.id.desc())
-                .limit(1)
-            ).scalar_one_or_none()
-            web_base = cfg.web_base_url.rstrip("/")
-            html_body = render_change_notice_html(
+        web_base = cfg.web_base_url.rstrip("/")
+
+        # Priority 1: High-risk warning page takes priority over the change notice.
+        latest_risk = _load_latest_risk(db, link.id)
+        if latest_risk is not None and latest_risk.level == "high":
+            html_body = render_risk_warning_html(
                 code=link.code,
                 target_url=link.target_url,
-                title=latest_snap.title if latest_snap else None,
-                changes=notice_changes,
+                level=latest_risk.level,
+                reasons=[str(r) for r in (latest_risk.reasons or [])],
+                checked_at=latest_risk.checked_at,
                 preview_url=f"{web_base}/{link.code}+",
             )
             return HTMLResponse(
@@ -474,6 +661,42 @@ def create_app(
                 status_code=status.HTTP_200_OK,
                 headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store"},
             )
+
+        # Priority 2: Net difference between first accepted snapshot and latest accepted snapshot.
+        confirmed_changes = _load_confirmed_changes(db, link.id)
+        if confirmed_changes:
+            accepted_snaps = (
+                db.execute(
+                    select(Snapshot)
+                    .where(Snapshot.link_id == link.id, Snapshot.is_candidate.is_(False))
+                    .order_by(Snapshot.fetched_at.asc(), Snapshot.id.asc())
+                )
+                .scalars()
+                .all()
+            )
+
+            if len(accepted_snaps) >= 2:
+                first_snap = accepted_snaps[0]
+                latest_snap = accepted_snaps[-1]
+                net_notice_changes = compute_net_notice_changes(
+                    first_paragraphs=list(first_snap.paragraphs or []),
+                    latest_paragraphs=list(latest_snap.paragraphs or []),
+                    first_fetched_at=first_snap.fetched_at,
+                    latest_fetched_at=latest_snap.fetched_at,
+                )
+                if net_notice_changes:
+                    html_body = render_change_notice_html(
+                        code=link.code,
+                        target_url=link.target_url,
+                        title=latest_snap.title,
+                        changes=net_notice_changes,
+                        preview_url=f"{web_base}/{link.code}+",
+                    )
+                    return HTMLResponse(
+                        content=html_body,
+                        status_code=status.HTTP_200_OK,
+                        headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store"},
+                    )
 
         return RedirectResponse(
             url=link.target_url,

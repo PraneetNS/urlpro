@@ -23,7 +23,7 @@ from worker.embeddings import cosine_similarity, embed_texts
 
 EmbedFn = Callable[[list[str]], list[list[float]]]
 
-MAX_EXCERPT_CHARS = 500
+MAX_EXCERPT_CHARS = 200
 PAIR_SIMILARITY_THRESHOLD = 45.0
 
 # Volatile noise patterns (entire line or inline trailing metadata).
@@ -180,13 +180,90 @@ def _clean_text(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", text).strip()
 
 
-def _truncate_excerpt(text: str | None) -> str | None:
+def _truncate_excerpt(text: str | None, *, max_chars: int = MAX_EXCERPT_CHARS) -> str | None:
     if text is None:
         return None
     cleaned = _clean_text(text)
-    if len(cleaned) <= MAX_EXCERPT_CHARS:
+    if len(cleaned) <= max_chars:
         return cleaned
-    return cleaned[: MAX_EXCERPT_CHARS - 1].rstrip() + "…"
+    return cleaned[: max_chars - 1].rstrip() + "…"
+
+
+def _slice_around_span(text: str, start: int, end: int, max_chars: int) -> str:
+    """Return a <= max_chars excerpt centered on [start:end], keeping changed words visible."""
+    cleaned = _clean_text(text)
+    if len(cleaned) <= max_chars:
+        return cleaned
+
+    span_len = max(1, end - start)
+    if span_len >= max_chars - 2:
+        # Changed span itself is very long; anchor at its start.
+        prefix = "…" if start > 0 else ""
+        avail = max_chars - len(prefix) - 1
+        return f"{prefix}{cleaned[start : start + avail].rstrip()}…"
+
+    pad = (max_chars - span_len) // 2
+    win_start = max(0, start - pad)
+    win_end = min(len(cleaned), win_start + max_chars)
+    win_start = max(0, win_end - max_chars)
+
+    need_left = win_start > 0
+    need_right = win_end < len(cleaned)
+    budget = max_chars - (1 if need_left else 0) - (1 if need_right else 0)
+
+    # Re-center with ellipsis budget accounted for.
+    pad = max(0, (budget - span_len) // 2)
+    win_start = max(0, start - pad)
+    win_end = min(len(cleaned), win_start + budget)
+    win_start = max(0, win_end - budget)
+
+    # Snap left edge forward to a word boundary if it stays before the changed span.
+    if win_start > 0:
+        space_pos = cleaned.find(" ", win_start, start)
+        if space_pos != -1 and space_pos + 1 <= start:
+            win_start = space_pos + 1
+
+    # Snap right edge backward to a word boundary if it stays after the changed span.
+    if win_end < len(cleaned):
+        rspace_pos = cleaned.rfind(" ", end, win_end)
+        if rspace_pos != -1 and rspace_pos >= end:
+            win_end = rspace_pos
+
+    snippet = cleaned[win_start:win_end].strip()
+    left_el = "…" if win_start > 0 else ""
+    right_el = "…" if win_end < len(cleaned) else ""
+    result = f"{left_el}{snippet}{right_el}"
+    if len(result) > max_chars:
+        result = result[: max_chars - 1].rstrip() + "…"
+    return result
+
+
+def excerpt_pair_around_change(
+    before: str,
+    after: str,
+    *,
+    max_chars: int = MAX_EXCERPT_CHARS,
+) -> tuple[str, str]:
+    """Produce <= max_chars before/after excerpts keeping the changed words visible."""
+    clean_b = _clean_text(before)
+    clean_a = _clean_text(after)
+    if len(clean_b) <= max_chars and len(clean_a) <= max_chars:
+        return clean_b, clean_a
+
+    matcher = difflib.SequenceMatcher(None, clean_b, clean_a, autojunk=False)
+    b_start, b_end = 0, min(len(clean_b), max_chars)
+    a_start, a_end = 0, min(len(clean_a), max_chars)
+    diff_ops = [op for op in matcher.get_opcodes() if op[0] != "equal"]
+    if diff_ops:
+        b_start = diff_ops[0][1]
+        b_end = diff_ops[-1][2]
+        a_start = diff_ops[0][3]
+        a_end = diff_ops[-1][4]
+
+    return (
+        _slice_around_span(clean_b, b_start, max(b_start + 1, b_end), max_chars),
+        _slice_around_span(clean_a, a_start, max(a_start + 1, a_end), max_chars),
+    )
 
 
 def is_noise_paragraph(paragraph: str) -> bool:
@@ -364,10 +441,11 @@ def _classify_edit(
         else:
             importance = "low"
 
+    before_ex, after_ex = excerpt_pair_around_change(before, after)
     return DetectedChange(
         kind=kind,
-        before_excerpt=_truncate_excerpt(before),
-        after_excerpt=_truncate_excerpt(after),
+        before_excerpt=before_ex,
+        after_excerpt=after_ex,
         importance=importance,
     )
 

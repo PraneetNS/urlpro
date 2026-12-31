@@ -1,4 +1,5 @@
 import { FormEvent, useState } from "react";
+import { AdminPage } from "./AdminPage";
 import { PreviewPage } from "./PreviewPage";
 
 interface CreatedLink {
@@ -18,6 +19,9 @@ function parsePreviewCode(pathname: string): string | null {
 }
 
 export function App() {
+  if (window.location.pathname === "/admin" || window.location.pathname === "/admin/") {
+    return <AdminPage />;
+  }
   const previewCode = parsePreviewCode(window.location.pathname);
   if (previewCode) {
     return <PreviewPage code={previewCode} />;

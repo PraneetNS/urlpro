@@ -25,6 +25,7 @@ from worker.fetcher import (
     detect_sensitive_url_reason,
     fetch_url,
 )
+from worker.risk import RiskAssessment, assess_risk
 from worker.robots import RobotsDecision, check_robots_txt
 from worker.schedule import CONFIRMATION_DELAY, compute_next_check_at, should_mark_dead
 
@@ -33,9 +34,7 @@ logger = logging.getLogger("receipts.worker.queue")
 DEFAULT_STALE_LOCK_SECONDS = 300
 DEFAULT_MAX_ATTEMPTS = 5
 DEFAULT_BASE_BACKOFF_SECONDS = 30
-EMPTY_PAGE_SKIP_REASON = (
-    "No readable paragraphs extracted from page (empty or script-only page)."
-)
+EMPTY_PAGE_SKIP_REASON = "No readable paragraphs extracted from page (empty or script-only page)."
 
 
 @dataclass(frozen=True)
@@ -84,9 +83,10 @@ def claim_next_job(
             {"stale_before": stale_before, "max_attempts": max_attempts},
         )
 
-        row = conn.execute(
-            text(
-                """
+        row = (
+            conn.execute(
+                text(
+                    """
                 SELECT j.id, j.type, j.link_id, j.attempts
                 FROM jobs j
                 WHERE (
@@ -102,13 +102,16 @@ def claim_next_job(
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
                 """
-            ),
-            {
-                "now": current_time,
-                "stale_before": stale_before,
-                "max_attempts": max_attempts,
-            },
-        ).mappings().first()
+                ),
+                {
+                    "now": current_time,
+                    "stale_before": stale_before,
+                    "max_attempts": max_attempts,
+                },
+            )
+            .mappings()
+            .first()
+        )
 
         if row is None:
             return None
@@ -132,17 +135,21 @@ def claim_next_job(
             },
         ).scalar_one()
 
-        link_row = conn.execute(
-            text(
-                """
+        link_row = (
+            conn.execute(
+                text(
+                    """
                 SELECT target_url, status, snapshot_skip_reason, created_at,
                        consecutive_failures, first_failure_at
                 FROM links
                 WHERE id = :link_id
                 """
-            ),
-            {"link_id": row["link_id"]},
-        ).mappings().one()
+                ),
+                {"link_id": row["link_id"]},
+            )
+            .mappings()
+            .one()
+        )
 
         return ClaimedJob(
             id=int(row["id"]),
@@ -484,18 +491,22 @@ def _process_recheck_job(
     clean_title = strip_nul(extracted.title) if extracted.title is not None else None
 
     with engine.begin() as conn:
-        baseline = conn.execute(
-            text(
-                """
+        baseline = (
+            conn.execute(
+                text(
+                    """
                 SELECT id, title, paragraphs, content_hash
                 FROM snapshots
                 WHERE link_id = :link_id AND is_candidate = FALSE
                 ORDER BY fetched_at DESC, id DESC
                 LIMIT 1
                 """
-            ),
-            {"link_id": job.link_id},
-        ).mappings().first()
+                ),
+                {"link_id": job.link_id},
+            )
+            .mappings()
+            .first()
+        )
 
         if not _complete_claimed_job_in_tx(conn, job):
             return "lost_claim"
@@ -619,9 +630,10 @@ def _process_confirm_change_job(
     created_at = job.link_created_at or now
 
     with engine.connect() as conn:
-        pending_rows = conn.execute(
-            text(
-                """
+        pending_rows = (
+            conn.execute(
+                text(
+                    """
                 SELECT c.id, c.from_snapshot, c.to_snapshot, c.kind,
                        c.before_excerpt, c.after_excerpt, c.importance,
                        s_to.fetched_at AS candidate_fetched_at,
@@ -633,9 +645,12 @@ def _process_confirm_change_job(
                 WHERE c.link_id = :link_id AND c.confirmed = FALSE
                 ORDER BY c.id ASC
                 """
-            ),
-            {"link_id": job.link_id},
-        ).mappings().all()
+                ),
+                {"link_id": job.link_id},
+            )
+            .mappings()
+            .all()
+        )
 
     if not pending_rows:
         with engine.begin() as conn:
@@ -794,6 +809,29 @@ def _process_confirm_change_job(
     return "confirmed" if confirmed_ids else "dismissed_transient"
 
 
+def _insert_risk_check_in_tx(
+    conn: Connection,
+    *,
+    link_id: int,
+    assessment: RiskAssessment,
+    checked_at: datetime,
+) -> None:
+    conn.execute(
+        text(
+            """
+            INSERT INTO risk_checks (link_id, level, reasons, checked_at)
+            VALUES (:link_id, :level, CAST(:reasons AS jsonb), :checked_at)
+            """
+        ),
+        {
+            "link_id": link_id,
+            "level": assessment.level,
+            "reasons": json.dumps(assessment.reasons),
+            "checked_at": checked_at,
+        },
+    )
+
+
 def process_job(
     engine: Engine,
     job: ClaimedJob,
@@ -802,6 +840,7 @@ def process_job(
     extract_fn: Callable[[str, str], ExtractedPage] = extract_content_in_subprocess,
     robots_fn: Callable[[str], RobotsDecision] | None = None,
     embed_fn: EmbedFn = embed_texts,
+    risk_fn: Callable[..., RiskAssessment] | None = None,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     base_backoff_seconds: int = DEFAULT_BASE_BACKOFF_SECONDS,
     now: datetime | None = None,
@@ -847,6 +886,16 @@ def process_job(
         clean_title = strip_nul(extracted.title) if extracted.title is not None else None
         created_at = job.link_created_at or current_time
 
+        risk_assessor = risk_fn or assess_risk
+        risk_assessment = risk_assessor(
+            target_url=job.target_url,
+            final_url=clean_final_url,
+            redirect_count=fetch_result.redirect_count,
+            html_text=fetch_result.text if "html" in fetch_result.content_type else None,
+            page_title=clean_title,
+            now=current_time,
+        )
+
         with engine.begin() as conn:
             if not _complete_claimed_job_in_tx(conn, job):
                 logger.warning("Worker lost claim for job %s; discarding snapshot.", job.id)
@@ -861,6 +910,12 @@ def process_job(
                 title=clean_title,
                 paragraphs=clean_paragraphs,
                 content_hash=extracted.content_hash,
+            )
+            _insert_risk_check_in_tx(
+                conn,
+                link_id=job.link_id,
+                assessment=risk_assessment,
+                checked_at=current_time,
             )
             conn.execute(
                 text(

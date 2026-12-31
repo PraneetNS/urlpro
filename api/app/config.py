@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     rate_limit_create_requests: int = 10
     rate_limit_create_window_seconds: int = 60
     trusted_proxies: str = ""
+    admin_token: str = ""
 
     @property
     def cors_origin_list(self) -> list[str]:

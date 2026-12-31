@@ -3,9 +3,10 @@ from datetime import UTC, datetime
 from sqlalchemy import create_engine
 
 from worker.config import WorkerSettings
-from worker.fetcher import FetchResult
+from worker.fetcher import FetchError, FetchResult
 from worker.main import check_database, run_worker
 from worker.queue import ClaimedJob, process_job
+from worker.risk import assess_risk
 
 
 def test_worker_settings_defaults() -> None:
@@ -54,7 +55,15 @@ def test_process_job_catches_persistence_errors_without_crashing() -> None:
                 byte_length=21,
             )
 
-        outcome = process_job(engine, job, fetch_fn=_ok_fetch)
+        def _offline_rdap(_u: str) -> FetchResult:
+            raise FetchError("offline test")
+
+        outcome = process_job(
+            engine,
+            job,
+            fetch_fn=_ok_fetch,
+            risk_fn=lambda **kw: assess_risk(**kw, rdap_fetch_fn=_offline_rdap),
+        )
         assert outcome == "error"
     finally:
         engine.dispose()

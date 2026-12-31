@@ -10,8 +10,29 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
-from worker.fetcher import FetchBlockedError, FetchResult, FetchSensitiveURLError
+from worker.fetcher import FetchBlockedError, FetchError, FetchResult, FetchSensitiveURLError
 from worker.queue import ClaimedJob, claim_next_job, process_job
+from worker.risk import RiskAssessment, assess_risk
+
+
+def _offline_rdap(_url: str) -> FetchResult:
+    raise FetchError("offline test")
+
+
+def _offline_risk(
+    *,
+    target_url: str,
+    final_url: str,
+    redirect_count: int = 0,
+    html: str | None = None,
+) -> RiskAssessment:
+    return assess_risk(
+        target_url=target_url,
+        final_url=final_url,
+        redirect_count=redirect_count,
+        html=html,
+        rdap_fetch_fn=_offline_rdap,
+    )
 
 
 @pytest.fixture
@@ -207,7 +228,9 @@ def test_successful_job_persists_snapshot_and_completes(pg_engine: Engine) -> No
 
     job = claim_next_job(pg_engine, now=now)
     assert job is not None
-    outcome = process_job(pg_engine, job, fetch_fn=_ok_fetch, now=now)
+    outcome = process_job(
+        pg_engine, job, fetch_fn=_ok_fetch, risk_fn=_offline_risk, now=now
+    )
     assert outcome == "completed"
 
     with pg_engine.connect() as conn:
@@ -224,6 +247,10 @@ def test_successful_job_persists_snapshot_and_completes(pg_engine: Engine) -> No
         job_status = conn.execute(
             text("SELECT status FROM jobs WHERE id = :id"), {"id": job_id}
         ).scalar_one()
+        risk_row = conn.execute(
+            text("SELECT level, reasons FROM risk_checks WHERE link_id = :id"),
+            {"id": link_id},
+        ).mappings().one()
 
     assert job_status == "completed"
     assert snap["http_status"] == 200
@@ -232,6 +259,8 @@ def test_successful_job_persists_snapshot_and_completes(pg_engine: Engine) -> No
     assert isinstance(snap["paragraphs"], list)
     assert len(snap["paragraphs"]) >= 1
     assert len(snap["content_hash"]) == 64
+    assert risk_row["level"] == "low"
+    assert isinstance(risk_row["reasons"], list)
 
 
 @pytest.mark.parametrize("status_code", [403, 404, 500])
@@ -349,7 +378,9 @@ def test_nul_characters_are_stripped_before_postgres_persistence(pg_engine: Engi
 
     job = claim_next_job(pg_engine, now=now)
     assert job is not None
-    outcome = process_job(pg_engine, job, fetch_fn=_nul_fetch, now=now)
+    outcome = process_job(
+        pg_engine, job, fetch_fn=_nul_fetch, risk_fn=_offline_risk, now=now
+    )
     assert outcome == "completed"
 
     with pg_engine.connect() as conn:
@@ -415,7 +446,9 @@ def test_worker_that_lost_claim_cannot_write_snapshot_or_complete_job(pg_engine:
             byte_length=30,
         )
 
-    outcome_a = process_job(pg_engine, worker_a_job, fetch_fn=_ok_fetch, now=t1)
+    outcome_a = process_job(
+        pg_engine, worker_a_job, fetch_fn=_ok_fetch, risk_fn=_offline_risk, now=t1
+    )
     assert outcome_a == "lost_claim"
 
     with pg_engine.connect() as conn:
@@ -479,6 +512,7 @@ def test_change_confirmation_requires_10_minutes_and_dismisses_transient_changes
             fetch_fn=_make_fetch(v1_html),
             robots_fn=lambda _u: "allow",
             embed_fn=_offline_embed,
+            risk_fn=_offline_risk,
             now=t0,
         )
         == "completed"
@@ -601,6 +635,7 @@ def test_dead_link_marked_after_three_failures_spread_over_24_hours(pg_engine: E
             fetch_fn=lambda u: FetchResult(u, 200, "text/html", ok_html, len(ok_html)),
             robots_fn=lambda _u: "allow",
             embed_fn=_offline_embed,
+            risk_fn=_offline_risk,
             now=t0,
         )
         == "completed"
@@ -685,7 +720,12 @@ def test_transient_a_b_a_discards_candidate_and_failed_confirm_retries_then_conf
     assert j0 is not None
     assert (
         process_job(
-            pg_engine, j0, fetch_fn=_fetch(html_a), robots_fn=lambda _u: "allow", now=t0
+            pg_engine,
+            j0,
+            fetch_fn=_fetch(html_a),
+            robots_fn=lambda _u: "allow",
+            risk_fn=_offline_risk,
+            now=t0,
         )
         == "completed"
     )

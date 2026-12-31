@@ -13,6 +13,12 @@ export interface ChangeItem {
   notice_worthy: boolean;
 }
 
+export interface RiskSummary {
+  level: "low" | "caution" | "high";
+  reasons: string[];
+  checked_at: string;
+}
+
 export interface LinkPreviewData {
   code: string;
   target_url: string;
@@ -25,6 +31,7 @@ export interface LinkPreviewData {
   first_seen_at: string | null;
   last_checked_at: string | null;
   notice_worthy: boolean;
+  risk?: RiskSummary | null;
   changes: ChangeItem[];
 }
 
@@ -240,6 +247,32 @@ export function PreviewPage({ code }: PreviewPageProps) {
               </div>
             )}
           </section>
+
+          {data.risk && (
+            <section className="rcpt-card" aria-label="Automated risk check">
+              <div className="rcpt-header" style={{ marginBottom: "0.4rem" }}>
+                <span
+                  className={
+                    data.risk.level === "high"
+                      ? "rcpt-pill rcpt-pill-blocked"
+                      : data.risk.level === "caution"
+                        ? "rcpt-pill rcpt-pill-changed"
+                        : "rcpt-pill rcpt-pill-pending"
+                  }
+                >
+                  Risk: {data.risk.level}
+                </span>
+                <span className="rcpt-meta">
+                  Checked {formatTimestampWithZone(data.risk.checked_at)}
+                </span>
+              </div>
+              <ul style={{ margin: "0.25rem 0 0", paddingLeft: "1.25rem", fontSize: "0.88rem" }}>
+                {data.risk.reasons.map((reason) => (
+                  <li key={reason}>{reason}</li>
+                ))}
+              </ul>
+            </section>
+          )}
 
           {data.changes.length > 0 && (
             <section aria-label="Confirmed changes">

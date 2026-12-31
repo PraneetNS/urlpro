@@ -28,6 +28,7 @@ MAX_BODY_BYTES: int = 2 * 1024 * 1024  # 2 MiB cap (both compressed wire and dec
 ALLOWED_CONTENT_TYPES: frozenset[str] = frozenset(
     {"text/html", "application/xhtml+xml", "text/plain"}
 )
+RDAP_CONTENT_TYPES: frozenset[str] = frozenset({"application/rdap+json", "application/json"})
 REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 USER_AGENT: str = "ReceiptsBot/0.1 (+https://receipts.invalid/bot)"
 
@@ -146,6 +147,8 @@ class FetchResult:
     content_type: str
     text: str
     byte_length: int
+    redirect_count: int = 0
+    redirect_chain: tuple[str, ...] = ()
 
 
 def detect_sensitive_url_reason(url: str) -> str | None:
@@ -343,13 +346,17 @@ async def _resolve_and_validate_host(
     return ipv4_addrs + ipv6_addrs
 
 
-def _parse_content_type(header_value: str | None) -> tuple[str, str | None]:
+def _parse_content_type(
+    header_value: str | None,
+    *,
+    allowed_content_types: frozenset[str] = ALLOWED_CONTENT_TYPES,
+) -> tuple[str, str | None]:
     if not header_value:
         raise FetchContentTypeError("Missing Content-Type header.")
 
     parts = [part.strip() for part in header_value.split(";")]
     media_type = parts[0].lower()
-    if media_type not in ALLOWED_CONTENT_TYPES:
+    if media_type not in allowed_content_types:
         raise FetchContentTypeError(f"Disallowed Content-Type: {media_type!r}")
 
     charset: str | None = None
@@ -518,13 +525,16 @@ async def fetch_url_async(
     connect_timeout_seconds: float = CONNECT_TIMEOUT_SECONDS,
     max_body_bytes: int = MAX_BODY_BYTES,
     max_redirects: int = MAX_REDIRECTS,
+    allowed_content_types: frozenset[str] = ALLOWED_CONTENT_TYPES,
 ) -> FetchResult:
     """Fetch a web page safely under one hard wall-clock deadline."""
     current_url = url.strip()
+    chain: list[str] = []
 
     try:
         async with asyncio.timeout(total_deadline_seconds):
             for hop in range(max_redirects + 1):
+                chain.append(current_url)
                 sensitive_reason = detect_sensitive_url_reason(current_url)
                 if sensitive_reason is not None:
                     raise FetchSensitiveURLError(sensitive_reason)
@@ -536,10 +546,15 @@ async def fetch_url_async(
                     scheme == "https" and port == 443
                 )
                 host_header = ascii_host if is_default_port else f"{ascii_host}:{port}"
+                accept_header = (
+                    "application/rdap+json, application/json"
+                    if allowed_content_types == RDAP_CONTENT_TYPES
+                    else "text/html,application/xhtml+xml,text/plain;q=0.9"
+                )
                 headers = {
                     "Host": host_header,
                     "User-Agent": USER_AGENT,
-                    "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9",
+                    "Accept": accept_header,
                     "Accept-Encoding": "gzip, deflate, identity",
                 }
                 extensions: dict[str, object] = {}
@@ -596,7 +611,8 @@ async def fetch_url_async(
                                     raise FetchSensitiveURLError(final_sensitive)
 
                                 media_type, header_charset = _parse_content_type(
-                                    response.headers.get("content-type")
+                                    response.headers.get("content-type"),
+                                    allowed_content_types=allowed_content_types,
                                 )
                                 body_bytes = await _read_body_with_limits(
                                     response,
@@ -612,6 +628,8 @@ async def fetch_url_async(
                                     content_type=media_type,
                                     text=decoded_text,
                                     byte_length=len(body_bytes),
+                                    redirect_count=hop,
+                                    redirect_chain=tuple(chain),
                                 )
                         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                             last_connect_error = exc
@@ -648,6 +666,7 @@ def fetch_url(
     connect_timeout_seconds: float = CONNECT_TIMEOUT_SECONDS,
     max_body_bytes: int = MAX_BODY_BYTES,
     max_redirects: int = MAX_REDIRECTS,
+    allowed_content_types: frozenset[str] = ALLOWED_CONTENT_TYPES,
 ) -> FetchResult:
     """Synchronous entry point for the hardened async fetcher."""
     return asyncio.run(
@@ -660,5 +679,6 @@ def fetch_url(
             connect_timeout_seconds=connect_timeout_seconds,
             max_body_bytes=max_body_bytes,
             max_redirects=max_redirects,
+            allowed_content_types=allowed_content_types,
         )
     )

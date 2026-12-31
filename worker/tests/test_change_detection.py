@@ -117,6 +117,22 @@ def test_availability_and_notice_rule_distinction_from_bare_numbers() -> None:
     assert bare_num[0].kind not in NOTICE_WORTHY_KINDS
 
 
+def test_excerpts_capped_at_200_chars_with_changed_words_visible() -> None:
+    prefix = "This is a long introductory legal paragraph explaining general platform terms. " * 6
+    before = f"{prefix}Annual renewal fee is ₹49,999 per seat under standard enterprise terms."
+    after = f"{prefix}Annual renewal fee is ₹69,999 per seat under standard enterprise terms."
+    assert len(before) > 500
+
+    changes = detect_changes("Terms", [before], "Terms", [after], embed_fn=_offline_hash_embed)
+    assert len(changes) == 1
+    assert changes[0].before_excerpt is not None
+    assert changes[0].after_excerpt is not None
+    assert len(changes[0].before_excerpt) <= 200
+    assert len(changes[0].after_excerpt) <= 200
+    assert "49,999" in changes[0].before_excerpt
+    assert "69,999" in changes[0].after_excerpt
+
+
 def test_price_roles_kept_and_equal_values_not_deduplicated() -> None:
     before_html = (
         "<html><head><title>Laptop</title></head><body>"

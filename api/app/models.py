@@ -109,9 +109,8 @@ class Change(Base):
     before_excerpt: Mapped[str | None] = mapped_column(Text, nullable=True)
     after_excerpt: Mapped[str | None] = mapped_column(Text, nullable=True)
     importance: Mapped[str] = mapped_column(String(16), server_default="low", nullable=False)
-    confirmed: Mapped[bool] = mapped_column(
-        Boolean, server_default=text("false"), nullable=False
-    )
+    confirmed: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
+    dismissed: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
 
 
 class RiskCheck(Base):
@@ -121,16 +120,22 @@ class RiskCheck(Base):
         Index("ix_risk_checks_link_id_checked_at", "link_id", "checked_at"),
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
     link_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
     )
     level: Mapped[str] = mapped_column(String(16), nullable=False)
     reasons: Mapped[list[Any]] = mapped_column(
-        JSONB, server_default=text("'[]'::jsonb"), nullable=False
+        JSONB().with_variant(JSON, "sqlite"),
+        server_default=text("'[]'"),
+        nullable=False,
     )
     checked_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=text("now()"), nullable=False
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
 
@@ -153,9 +158,7 @@ class Report(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
-    resolved: Mapped[bool] = mapped_column(
-        Boolean, server_default=text("false"), nullable=False
-    )
+    resolved: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
 
 
 class Job(Base):
