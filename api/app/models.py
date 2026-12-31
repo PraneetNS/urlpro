@@ -12,6 +12,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    func,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -25,16 +26,23 @@ class Base(DeclarativeBase):
 class Link(Base):
     __tablename__ = "links"
     __table_args__ = (
-        CheckConstraint("status IN ('active', 'dead', 'blocked')", name="ck_links_status"),
+        CheckConstraint(
+            "status IN ('active', 'dead', 'blocked', 'deleted')",
+            name="ck_links_status",
+        ),
         UniqueConstraint("code", name="uq_links_code"),
         Index("ix_links_next_check_at", "next_check_at"),
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
     code: Mapped[str] = mapped_column(String(32), nullable=False)
     target_url: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=text("now()"), nullable=False
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     status: Mapped[str] = mapped_column(String(16), server_default="active", nullable=False)
     next_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -33,6 +33,11 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-receipts}:${POSTGRES_PASSWORD:-receipts}@db:5432/${POSTGRES_DB:-receipts}
       BASE_URL: ${BASE_URL:-http://localhost:8000}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+      OWN_DOMAINS: ${OWN_DOMAINS:-}
+      BLOCKED_SHORTENER_DOMAINS: ${BLOCKED_SHORTENER_DOMAINS:-bit.ly,t.co,tinyurl.com,goo.gl,ow.ly,is.gd,buff.ly,rebrand.ly,cutt.ly,rb.gy,shorturl.at,tiny.cc,bl.ink,lnkd.in,short.io}
+      RATE_LIMIT_CREATE_REQUESTS: ${RATE_LIMIT_CREATE_REQUESTS:-10}
+      RATE_LIMIT_CREATE_WINDOW_SECONDS: ${RATE_LIMIT_CREATE_WINDOW_SECONDS:-60}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
     ports:
       - "${API_PORT:-8000}:8000"
     depends_on:
