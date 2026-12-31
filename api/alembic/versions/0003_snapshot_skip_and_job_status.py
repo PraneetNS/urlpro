@@ -1,6 +1,6 @@
 """Add snapshot_skip_reason to links and status to jobs.
 
-Revision ID: 0003_snapshot_skip_and_job_status
+Revision ID: 0003_snapshot_skip_job_status
 Revises: 0002_add_deleted_link_status
 Create Date: 2026-12-31 06:30:00.000000
 """
@@ -10,7 +10,7 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0003_snapshot_skip_and_job_status"
+revision: str = "0003_snapshot_skip_job_status"
 down_revision: str | Sequence[str] | None = "0002_add_deleted_link_status"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
