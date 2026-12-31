@@ -19,14 +19,11 @@ from app.db import get_db
 from app.logging_utils import JsonLogFormatter, redact_sensitive_text
 from app.main import create_app
 from app.models import Base, Job, Link
-from app.rate_limit import InMemoryRateLimiter
 
 
 def _make_client(
     *,
     settings: Settings | None = None,
-    report_rate_limiter: InMemoryRateLimiter | None = None,
-    admin_rate_limiter: InMemoryRateLimiter | None = None,
     alert_notifier: AlertNotifier | None = None,
 ) -> tuple[TestClient, sessionmaker[Session]]:
     engine = create_engine(
@@ -45,8 +42,6 @@ def _make_client(
     )
     app = create_app(
         settings=cfg,
-        report_rate_limiter=report_rate_limiter,
-        admin_rate_limiter=admin_rate_limiter,
         alert_notifier=alert_notifier,
     )
 
@@ -156,8 +151,12 @@ def test_alert_notifier_sends_redacted_payload_and_respects_cooldown() -> None:
 
 def test_rate_limiting_on_reports_and_admin_login_attempts() -> None:
     client, _sf = _make_client(
-        report_rate_limiter=InMemoryRateLimiter(max_requests=2, window_seconds=60),
-        admin_rate_limiter=InMemoryRateLimiter(max_requests=2, window_seconds=60),
+        settings=Settings(
+            base_url="https://rcpt.example",
+            admin_token="prod-secret-token-123456",
+            rate_limit_report_requests=2,
+            rate_limit_admin_requests=2,
+        )
     )
     created = client.post("/api/links", json={"url": "https://example.com/item"}).json()
     code = created["code"]
@@ -181,6 +180,19 @@ def test_rate_limiting_on_reports_and_admin_login_attempts() -> None:
     adm3 = client.get("/api/admin/reports", headers={"Authorization": "Bearer wrong3"})
     assert adm3.status_code == 429
     assert int(adm3.headers["retry-after"]) >= 1
+
+
+def test_working_admin_is_not_limited_but_guessing_is() -> None:
+    client, _sf = _make_client(
+        settings=Settings(admin_token="prod-secret-token-123456", rate_limit_admin_requests=2)
+    )
+    good = {"Authorization": "Bearer prod-secret-token-123456"}
+    for _ in range(10):
+        assert client.get("/api/admin/reports", headers=good).status_code == 200
+    for _ in range(2):
+        assert client.get("/api/admin/reports", headers={}).status_code == 401
+    # Once the limit is used up, even the right token waits, so guessing cannot be told apart.
+    assert client.get("/api/admin/reports", headers=good).status_code == 429
 
 
 def test_admin_metrics_and_public_info_endpoints() -> None:

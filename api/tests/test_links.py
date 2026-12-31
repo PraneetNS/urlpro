@@ -13,7 +13,7 @@ from app.config import Settings
 from app.db import get_db
 from app.main import create_app
 from app.models import Base, Job, Link
-from app.rate_limit import InMemoryRateLimiter, get_client_ip
+from app.rate_limit import get_client_ip
 from app.security import CODE_ALPHABET, CODE_LENGTH, generate_code, hash_owner_token
 
 
@@ -21,7 +21,6 @@ def _make_test_client(
     *,
     settings: Settings | None = None,
     code_generator: Callable[[], str] = generate_code,
-    rate_limiter: InMemoryRateLimiter | None = None,
 ) -> tuple[TestClient, sessionmaker[Session]]:
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
@@ -42,7 +41,6 @@ def _make_test_client(
     app = create_app(
         settings=cfg,
         code_generator=code_generator,
-        rate_limiter=rate_limiter,
     )
 
     def _override_db() -> Generator[Session, None, None]:
@@ -232,10 +230,12 @@ def test_delete_requires_valid_owner_token() -> None:
     assert missing.status_code == 404
 
 
-def test_rate_limit_enforced_and_ignores_untrusted_xff() -> None:
+def test_rate_limit_enforced_and_ignores_untrusted_xff(monkeypatch: pytest.MonkeyPatch) -> None:
     now = [1000.0]
-    limiter = InMemoryRateLimiter(max_requests=2, window_seconds=60, clock=lambda: now[0])
-    client, _ = _make_test_client(rate_limiter=limiter)
+    monkeypatch.setattr("app.throttle.time.time", lambda: now[0])
+    client, _ = _make_test_client(
+        settings=Settings(base_url="https://rcpt.example", rate_limit_create_requests=2)
+    )
 
     assert client.post("/api/links", json={"url": "https://example.com/1"}).status_code == 201
     assert client.post("/api/links", json={"url": "https://example.com/2"}).status_code == 201
@@ -255,13 +255,13 @@ def test_rate_limit_enforced_and_ignores_untrusted_xff() -> None:
 
 
 def test_rate_limit_respects_xff_only_when_proxy_trusted() -> None:
-    limiter = InMemoryRateLimiter(max_requests=1, window_seconds=60)
     # TestClient peer host is "testclient"; verify IP-based proxy trust via direct unit check too.
     settings = Settings(
         base_url="https://rcpt.example",
         trusted_proxies="127.0.0.1/32",
+        rate_limit_create_requests=1,
     )
-    client, _ = _make_test_client(settings=settings, rate_limiter=limiter)
+    client, _ = _make_test_client(settings=settings)
     # Peer is "testclient" (not 127.0.0.1), so XFF is still ignored.
     assert (
         client.post(

@@ -31,8 +31,7 @@ def engine() -> Generator[Engine, None, None]:
     engine.dispose()
 
 
-@pytest.fixture
-def clients(engine: Engine) -> list[TestClient]:
+def _clients(engine: Engine, ip: str = "testclient", **settings) -> list[TestClient]:
     """Separate app instances share nothing but the database, like separate API processes."""
     factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
@@ -42,10 +41,21 @@ def clients(engine: Engine) -> list[TestClient]:
 
     clients = []
     for _ in range(4):
-        app = create_app(settings=Settings(base_url="https://rcpt.example", cors_origins=""))
+        app = create_app(
+            settings=Settings(base_url="https://rcpt.example", cors_origins="", **settings)
+        )
         app.dependency_overrides[get_db] = _db
-        clients.append(TestClient(app, base_url="https://rcpt.example", follow_redirects=False))
+        clients.append(
+            TestClient(
+                app, base_url="https://rcpt.example", follow_redirects=False, client=(ip, 50000)
+            )
+        )
     return clients
+
+
+@pytest.fixture
+def clients(engine: Engine) -> list[TestClient]:
+    return _clients(engine, rate_limit_create_requests=100_000)
 
 
 def _create(client: TestClient, **controls) -> tuple[str, dict[str, str]]:
@@ -162,3 +172,41 @@ def test_parallel_requests_with_one_idempotency_key_create_one_link(
     with Session(engine) as db:
         found = db.execute(select(Link).where(Link.target_url.endswith(headers["Idempotency-Key"])))
         assert len(found.all()) == 1
+
+
+def _new_ip() -> str:
+    """An address no earlier test run has used up."""
+    return f"2001:db8:{os.urandom(2).hex()}:{os.urandom(2).hex()}::1"
+
+
+@pytest.mark.parametrize("endpoint", ["create", "report", "admin"])
+def test_request_limits_are_shared_by_all_processes(engine: Engine, endpoint: str) -> None:
+    code, _headers = _create(_clients(engine, _new_ip())[0])
+    limits = {f"rate_limit_{endpoint}_requests": 7}
+    limited = _clients(engine, _new_ip(), admin_token="the-real-admin-token", **limits)
+
+    def call(i: int) -> int:
+        client = limited[i % 4]
+        if endpoint == "create":
+            return client.post("/api/links", json={"url": URL}).status_code
+        if endpoint == "report":
+            return client.post(f"/api/links/{code}/report", json={"reason": "spam"}).status_code
+        guess = {"Authorization": f"Bearer guess-{i}"}
+        return client.get("/api/admin/reports", headers=guess).status_code
+
+    accepted = 401 if endpoint == "admin" else 201
+    assert _together(28, call) == {accepted: 7, 429: 21}
+    # Another visitor is not affected.
+    other = _clients(engine, _new_ip(), **limits)[0]
+    assert other.post("/api/links", json={"url": URL}).status_code == 201
+
+
+def test_one_ipv6_network_counts_as_one_visitor(engine: Engine) -> None:
+    network = _new_ip().removesuffix("1")
+    results = [
+        _clients(engine, f"{network}{i:x}", rate_limit_create_requests=2)[0]
+        .post("/api/links", json={"url": URL})
+        .status_code
+        for i in range(1, 4)
+    ]
+    assert results == [201, 201, 429]

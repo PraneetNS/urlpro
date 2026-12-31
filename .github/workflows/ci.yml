@@ -375,6 +375,13 @@ jobs:
           echo "Redirect with Redis stopped (expected 302): ${down}"
           test "${down}" = "302"
           docker compose -f docker-compose.prod.yml start redis
+      - name: Verify the admin login limit holds across all API processes
+        run: |
+          codes=$(seq 40 | xargs -P 8 -I{} curl -sS -o /dev/null -w "%{http_code}\n" \
+            -H "Authorization: Bearer wrong-{}" http://127.0.0.1:80/api/admin/reports)
+          echo "${codes}" | sort | uniq -c
+          test "$(echo "${codes}" | grep -c 401)" = "10"
+          test "$(echo "${codes}" | grep -c 429)" = "30"
       - name: Dump prod compose logs on failure
         if: failure()
         run: |

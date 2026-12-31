@@ -1,4 +1,4 @@
-"""Guessing limits stored in PostgreSQL, so every API process shares one count."""
+"""Request and guessing limits stored in PostgreSQL, so every API process shares one count."""
 
 from __future__ import annotations
 

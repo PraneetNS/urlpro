@@ -1,9 +1,6 @@
+"""Work out which client a request came from, for limits and logs."""
+
 import ipaddress
-import math
-import threading
-import time
-from collections import deque
-from collections.abc import Callable
 
 from fastapi import Request
 
@@ -49,35 +46,3 @@ def get_client_ip(request: Request, trusted_proxies: list[str]) -> str:
         if not _ip_in_networks(candidate, networks):
             return candidate
     return candidates[0] if candidates else peer_ip
-
-
-class InMemoryRateLimiter:
-    """Thread-safe sliding-window in-memory rate limiter keyed by client IP."""
-
-    def __init__(
-        self,
-        *,
-        max_requests: int,
-        window_seconds: int,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self.max_requests = max_requests
-        self.window_seconds = window_seconds
-        self._clock = clock
-        self._lock = threading.Lock()
-        self._hits: dict[str, deque[float]] = {}
-
-    def check(self, key: str) -> tuple[bool, int]:
-        now = self._clock()
-        cutoff = now - self.window_seconds
-        with self._lock:
-            bucket = self._hits.setdefault(key, deque())
-            while bucket and bucket[0] <= cutoff:
-                bucket.popleft()
-
-            if len(bucket) >= self.max_requests:
-                retry_after = max(1, math.ceil(self.window_seconds - (now - bucket[0])))
-                return False, retry_after
-
-            bucket.append(now)
-            return True, 0

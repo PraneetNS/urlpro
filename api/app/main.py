@@ -75,7 +75,7 @@ from app.notice import (
     render_risk_warning_html,
 )
 from app.pages import gate_page, message_page, preview_card
-from app.rate_limit import InMemoryRateLimiter, get_client_ip
+from app.rate_limit import get_client_ip
 from app.routing import (
     VARIANT_COOKIE,
     VARIANT_COOKIE_AGE,
@@ -93,7 +93,7 @@ from app.security import (
     generate_code,
     hash_token,
 )
-from app.throttle import refund_attempt, reserve_attempt
+from app.throttle import Limit, client_subject, refund_attempt, reserve_attempt
 
 configure_structured_logging("api")
 logger = logging.getLogger("receipts.api")
@@ -358,9 +358,6 @@ def create_app(
     *,
     settings: Settings | None = None,
     code_generator: Callable[[], str] = generate_code,
-    rate_limiter: InMemoryRateLimiter | None = None,
-    report_rate_limiter: InMemoryRateLimiter | None = None,
-    admin_rate_limiter: InMemoryRateLimiter | None = None,
     alert_notifier: AlertNotifier | None = None,
     hot_cache: HotCache | None = None,
     txt_lookup: TxtLookup = lookup_txt,
@@ -368,18 +365,6 @@ def create_app(
     cfg = settings or get_settings()
     cfg.validate_production_config()
 
-    limiter = rate_limiter or InMemoryRateLimiter(
-        max_requests=cfg.rate_limit_create_requests,
-        window_seconds=cfg.rate_limit_create_window_seconds,
-    )
-    rep_limiter = report_rate_limiter or InMemoryRateLimiter(
-        max_requests=cfg.rate_limit_report_requests,
-        window_seconds=cfg.rate_limit_report_window_seconds,
-    )
-    adm_limiter = admin_rate_limiter or InMemoryRateLimiter(
-        max_requests=cfg.rate_limit_admin_requests,
-        window_seconds=cfg.rate_limit_admin_window_seconds,
-    )
     alerts = alert_notifier or AlertNotifier(cfg.alert_webhook_url, service="api")
 
     cache = hot_cache or HotCache(cfg, alerts)
@@ -442,8 +427,22 @@ def create_app(
         )
         return response
 
+    def client_limit(request: Request, scope: str, max_requests: int, window: int) -> Limit:
+        ip = client_subject(get_client_ip(request, cfg.trusted_proxy_list))
+        return Limit(scope, ip, max_requests, window)
+
+    def refuse_over_limit(db: Session, limit: Limit, detail: str) -> None:
+        retry_after = reserve_attempt(db, [limit])
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=detail,
+                headers={"Retry-After": str(retry_after)},
+            )
+
     def require_admin(
         request: Request,
+        db: Annotated[Session, Depends(get_db)],
         authorization: Annotated[str | None, Header()] = None,
     ) -> None:
         if not cfg.admin_token:
@@ -451,20 +450,18 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Admin access is not configured.",
             )
-        client_ip = get_client_ip(request, cfg.trusted_proxy_list)
-        allowed, retry_after = adm_limiter.check(f"admin:{client_ip}")
-        if not allowed:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Too many admin requests. Try again later.",
-                headers={"Retry-After": str(retry_after)},
-            )
+        limit = client_limit(
+            request, "admin_ip", cfg.rate_limit_admin_requests, cfg.rate_limit_admin_window_seconds
+        )
+        refuse_over_limit(db, limit, "Too many admin requests. Try again later.")
         token = extract_bearer_token(authorization)
         if not token or not hmac.compare_digest(token, cfg.admin_token):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Valid admin credentials required.",
             )
+        # Only wrong tokens use up the limit, so an admin can keep working.
+        refund_attempt(db, [limit])
 
     @app.get("/health", tags=["system"])
     def health(db: Annotated[Session, Depends(get_db)]) -> JSONResponse:
@@ -507,13 +504,13 @@ def create_app(
         idempotency_key: Annotated[str | None, Header()] = None,
     ) -> CreateLinkResponse:
         client_ip = get_client_ip(request, cfg.trusted_proxy_list)
-        allowed, retry_after = limiter.check(client_ip)
-        if not allowed:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Rate limit exceeded. Try again later.",
-                headers={"Retry-After": str(retry_after)},
-            )
+        limit = client_limit(
+            request,
+            "create_ip",
+            cfg.rate_limit_create_requests,
+            cfg.rate_limit_create_window_seconds,
+        )
+        refuse_over_limit(db, limit, "Rate limit exceeded. Try again later.")
 
         record = None
         if idempotency_key is not None:
@@ -730,14 +727,13 @@ def create_app(
         db: Annotated[Session, Depends(get_db)],
         domain: str | None = None,
     ) -> CreateReportResponse:
-        client_ip = get_client_ip(request, cfg.trusted_proxy_list)
-        allowed, retry_after = rep_limiter.check(f"report:{client_ip}")
-        if not allowed:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Rate limit exceeded. Try again later.",
-                headers={"Retry-After": str(retry_after)},
-            )
+        limit = client_limit(
+            request,
+            "report_ip",
+            cfg.rate_limit_report_requests,
+            cfg.rate_limit_report_window_seconds,
+        )
+        refuse_over_limit(db, limit, "Rate limit exceeded. Try again later.")
 
         reason = payload.reason.strip()
         if not reason or len(reason) > 500:
