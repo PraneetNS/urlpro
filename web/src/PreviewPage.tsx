@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { downloadChangeCard } from "./changeCard";
 import { computeWordDiff } from "./diffHighlight";
-import { formatTimestampWithZone } from "./format";
+import { describeEdit, formatTimestampWithZone } from "./format";
 
 export interface ChangeItem {
   id: number;
@@ -13,6 +13,7 @@ export interface ChangeItem {
   to_fetched_at: string | null;
   notice_worthy: boolean;
   earlier_destination?: boolean;
+  destination_url?: string | null;
 }
 
 export interface RiskSummary {
@@ -44,6 +45,14 @@ export interface LinkPreviewData {
   expires_at: string | null;
   max_clicks: number | null;
   edits: { old_url: string | null; new_url: string | null; edited_at: string }[];
+  has_routing: boolean;
+  routes: {
+    when: string;
+    url: string;
+    risk_level: string | null;
+    risk_reasons: string[];
+    last_checked_at: string | null;
+  }[];
 }
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "http://localhost:8000";
@@ -96,6 +105,9 @@ function describeRules(data: LinkPreviewData): string[] {
         ? "This link needs a password."
         : "This link needs a one-time code.",
     );
+  }
+  if (data.has_routing) {
+    rules.push("This link sends some visitors to a different page.");
   }
   if (data.redirect_type === 301) {
     rules.push("This is a permanent redirect, so browsers may skip later warnings.");
@@ -307,18 +319,37 @@ export function PreviewPage({ code }: PreviewPageProps) {
             </section>
           )}
 
+          {data.routes.length > 0 && (
+            <section className="rcpt-card" aria-label="Other destinations">
+              <h2 className="rcpt-title">Where some visitors go instead</h2>
+              {data.routes.map((route, index) => (
+                <div key={index}>
+                  <p className="rcpt-meta">
+                    {route.when} · Risk: {route.risk_level ?? "not checked yet"}
+                    {route.last_checked_at &&
+                      ` · Checked ${formatTimestampWithZone(route.last_checked_at)}`}
+                  </p>
+                  <p className="rcpt-url">{route.url}</p>
+                  {route.risk_level !== "low" && route.risk_reasons.length > 0 && (
+                    <ul className="rcpt-codes">
+                      {route.risk_reasons.map((reason) => (
+                        <li key={reason}>{reason}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ))}
+            </section>
+          )}
+
           {data.edits.length > 0 && (
             <section className="rcpt-card" aria-label="Destination history">
               <h2 className="rcpt-title">The owner changed where this link goes</h2>
-              {data.edits.map((edit) => (
-                <div key={edit.edited_at}>
+              {data.edits.map((edit, index) => (
+                <div key={index}>
                   <p className="rcpt-meta">{formatTimestampWithZone(edit.edited_at)}</p>
-                  {edit.old_url && (
-                    <p className="rcpt-url">
-                      From {edit.old_url}
-                      <br />
-                      To {edit.new_url}
-                    </p>
+                  {(edit.old_url || edit.new_url) && (
+                    <p className="rcpt-url">{describeEdit(edit)}</p>
                   )}
                 </div>
               ))}
@@ -344,6 +375,9 @@ export function PreviewPage({ code }: PreviewPageProps) {
                       <span className="rcpt-pill rcpt-pill-changed">{label}</span>
                       <span className="rcpt-meta">Importance: {change.importance}</span>
                     </div>
+                    {change.destination_url && (
+                      <p className="rcpt-url">Seen on {change.destination_url}</p>
+                    )}
                     {change.earlier_destination && (
                       <p className="rcpt-meta">Seen on an earlier destination of this link.</p>
                     )}
@@ -397,7 +431,7 @@ export function PreviewPage({ code }: PreviewPageProps) {
                               code: data.code,
                               targetUrl: change.earlier_destination
                                 ? "an earlier destination of this link"
-                                : (data.target_url ?? ""),
+                                : (change.destination_url ?? data.target_url ?? ""),
                               kindLabel: label,
                               beforeText: change.before_excerpt,
                               afterText: change.after_excerpt,

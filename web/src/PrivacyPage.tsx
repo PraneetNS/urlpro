@@ -73,7 +73,8 @@ export function PrivacyPage() {
             Receipts does not snapshot URLs that contain tokens, keys, or secrets in query
             parameters or fragments. Owner tokens, link passwords and one-time codes are stored
             only as hashes. To stop password guessing we count attempts under a hash of the
-            visitor&apos;s IP address, and delete old counts after about a day.
+            visitor&apos;s IP address, and delete old counts after about a day. Links that run a
+            split test set one cookie for that link, so you keep seeing the same version.
           </p>
         </section>
 

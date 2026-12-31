@@ -105,7 +105,9 @@ def require_user(user: Annotated[User | None, Depends(optional_user)]) -> User:
 
 
 def load_link_or_404(db: Session, code: str) -> Link:
-    link = db.execute(select(Link).where(Link.code == code)).scalar_one_or_none()
+    link = db.execute(
+        select(Link).where(Link.code == code, Link.parent_id.is_(None))
+    ).scalar_one_or_none()
     if link is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Link not found.")
     return link
@@ -311,7 +313,9 @@ def register_account_routes(app: FastAPI, cfg: Settings) -> None:
         db: Annotated[Session, Depends(get_db)],
     ) -> OwnedLinkItem:
         link = db.execute(
-            select(Link).where(Link.code == code).with_for_update(key_share=True)
+            select(Link)
+            .where(Link.code == code, Link.parent_id.is_(None))
+            .with_for_update(key_share=True)
         ).scalar_one_or_none()
         if link is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Link not found.")

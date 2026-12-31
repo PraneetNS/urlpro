@@ -26,6 +26,8 @@ EXPECTED_TABLES: dict[str, set[str]] = {
         "disabled_at",
         "destination_changed_at",
         "destination_rev",
+        "parent_id",
+        "has_routing",
     },
     "snapshots": {
         "id",
@@ -95,6 +97,19 @@ EXPECTED_TABLES: dict[str, set[str]] = {
     "user_sessions": {"id", "user_id", "token_hash", "created_at", "expires_at"},
     "link_edits": {"id", "link_id", "old_url", "new_url", "edited_at"},
     "gate_codes": {"id", "link_id", "code_hash", "created_at", "used_at"},
+    "rules": {
+        "id",
+        "link_id",
+        "position",
+        "kind",
+        "device",
+        "os",
+        "country",
+        "region",
+        "language",
+        "destination_id",
+    },
+    "variants": {"id", "link_id", "weight", "destination_id"},
     "attempt_counters": {"key", "window_start", "attempts"},
 }
 
@@ -114,6 +129,6 @@ def test_alembic_has_single_head_revision() -> None:
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
     assert len(heads) == 1
-    assert heads[0] == "0009_accounts_link_controls"
+    assert heads[0] == "0010_smart_routing"
     for rev in script.walk_revisions():
         assert len(rev.revision) <= 32, f"Revision ID exceeds VARCHAR(32): {rev.revision}"

@@ -30,3 +30,11 @@ export function toLocalInput(iso: string | null): string {
   const date = new Date(iso);
   return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
+
+/** Routing changes add or remove a destination; other edits replace the main one. */
+export function describeEdit(edit: { old_url: string | null; new_url: string | null }): string {
+  if (edit.old_url && edit.new_url) {
+    return `${edit.old_url} → ${edit.new_url}`;
+  }
+  return edit.new_url ? `Added ${edit.new_url}` : `Removed ${edit.old_url}`;
+}

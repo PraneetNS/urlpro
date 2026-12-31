@@ -1,8 +1,9 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import { api, ApiError, errorMessage, recallOwnerToken, rememberOwnerToken } from "./api";
-import { formatTimestampWithZone, toLocalInput } from "./format";
+import { describeEdit, formatTimestampWithZone, toLocalInput } from "./format";
+import { type Routing, RoutingForm } from "./RoutingForm";
 
-export interface ManagedLink {
+export interface ManagedLink extends Routing {
   code: string;
   short_url: string;
   target_url: string;
@@ -16,7 +17,7 @@ export interface ManagedLink {
   gate_type: "password" | "code" | null;
   unused_gate_codes: number;
   claimed: boolean;
-  edits: { old_url: string; new_url: string; edited_at: string }[];
+  edits: { old_url: string | null; new_url: string | null; edited_at: string }[];
   warnings: string[];
 }
 
@@ -197,6 +198,18 @@ export function ManagePage({ code }: { code: string }) {
             link={link}
             onSave={(body) => patch(body, "Rules saved.")}
           />
+          <RoutingForm
+            key={JSON.stringify([link.rules, link.variants])}
+            routing={link}
+            defaultUrl={link.target_url}
+            onSave={(body) =>
+              run(
+                () =>
+                  api<ManagedLink>(`${path}/rules`, { method: "PUT", body, ownerToken: token }),
+                "Routing saved.",
+              )
+            }
+          />
           <GateForm
             key={link.gate_type ?? "none"}
             link={link}
@@ -212,12 +225,10 @@ export function ManagePage({ code }: { code: string }) {
           {link.edits.length > 0 && (
             <section className="rcpt-card" aria-label="Destination history">
               <h2 className="rcpt-title">Destination history</h2>
-              {link.edits.map((edit) => (
-                <div key={edit.edited_at}>
+              {link.edits.map((edit, index) => (
+                <div key={index}>
                   <p className="rcpt-meta">{formatTimestampWithZone(edit.edited_at)}</p>
-                  <p className="rcpt-url">
-                    {edit.old_url} → {edit.new_url}
-                  </p>
+                  <p className="rcpt-url">{describeEdit(edit)}</p>
                 </div>
               ))}
             </section>

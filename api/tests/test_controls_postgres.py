@@ -129,7 +129,13 @@ def test_parallel_edits_are_all_logged_in_an_unbroken_chain(clients: list[TestCl
 
 @pytest.mark.parametrize(
     "rule",
-    ["max_clicks = 5", "expires_at = now()", "gate_type = 'code'", "destination_rev = 1"],
+    [
+        "max_clicks = 5",
+        "expires_at = now()",
+        "gate_type = 'code'",
+        "destination_rev = 1",
+        "has_routing = true",
+    ],
 )
 def test_database_itself_refuses_301_with_rules(
     engine: Engine, clients: list[TestClient], rule: str

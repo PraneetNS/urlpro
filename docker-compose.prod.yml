@@ -42,6 +42,8 @@ services:
     command: ["uv", "run", "--frozen", "--no-dev", "alembic", "upgrade", "head"]
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+    volumes:
+      - ./geoip:/geoip:ro
     depends_on:
       db:
         condition: service_healthy
@@ -84,6 +86,7 @@ services:
       RATE_LIMIT_ADMIN_WINDOW_SECONDS: ${RATE_LIMIT_ADMIN_WINDOW_SECONDS:-60}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       ADMIN_TOKEN: ${ADMIN_TOKEN:?ADMIN_TOKEN must be set}
+      GEOIP_DB_PATH: ${GEOIP_DB_PATH:-}
       REMOVAL_CONTACT_EMAIL: ${REMOVAL_CONTACT_EMAIL:?REMOVAL_CONTACT_EMAIL must be set}
       BOT_CONTACT_URL: ${BOT_CONTACT_URL:?BOT_CONTACT_URL must be set}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}

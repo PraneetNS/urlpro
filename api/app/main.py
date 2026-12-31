@@ -48,6 +48,19 @@ from app.notice import (
 )
 from app.pages import gate_page, message_page
 from app.rate_limit import InMemoryRateLimiter, get_client_ip
+from app.routing import (
+    VARIANT_COOKIE,
+    VARIANT_COOKIE_AGE,
+    Route,
+    choose_route,
+    describe_rule,
+    describe_visitor,
+    get_geoip,
+    load_children,
+    load_rules,
+    load_variants,
+    set_children_status,
+)
 from app.security import (
     generate_code,
     generate_owner_token,
@@ -102,12 +115,23 @@ class ChangeItemResponse(BaseModel):
     to_fetched_at: datetime | None
     notice_worthy: bool
     earlier_destination: bool = False
+    destination_url: str | None = None
 
 
 class RiskSummaryResponse(BaseModel):
     level: str  # low | caution | high (never "safe")
     reasons: list[str]
     checked_at: datetime
+
+
+class RouteItem(BaseModel):
+    """A destination some visitors get, with its own check results."""
+
+    when: str
+    url: str
+    risk_level: str | None
+    risk_reasons: list[str]
+    last_checked_at: datetime | None
 
 
 class LinkPreviewResponse(BaseModel):
@@ -133,6 +157,8 @@ class LinkPreviewResponse(BaseModel):
     expires_at: datetime | None
     max_clicks: int | None
     edits: list[LinkEditItem]
+    has_routing: bool
+    routes: list[RouteItem]
 
 
 class CreateReportRequest(BaseModel):
@@ -273,6 +299,28 @@ def _load_latest_risk(db: Session, link: Link) -> RiskCheck | None:
         .order_by(RiskCheck.checked_at.desc(), RiskCheck.id.desc())
         .limit(1)
     ).scalar_one_or_none()
+
+
+def describe_routes(db: Session, link: Link, children: list[Link]) -> list[RouteItem]:
+    by_id = {c.id: c for c in (link, *children)}
+    shown = [
+        *((describe_rule(r), r.destination_id) for r in load_rules(db, link.id)),
+        *((f"{v.weight}% of other visitors", v.destination_id) for v in load_variants(db, link.id)),
+    ]
+    routes = []
+    for when, destination_id in shown:
+        destination = by_id[destination_id]
+        risk = _load_latest_risk(db, destination)
+        routes.append(
+            RouteItem(
+                when=when,
+                url=destination.target_url,
+                risk_level=risk.level if risk is not None else None,
+                risk_reasons=[str(r) for r in risk.reasons or []] if risk is not None else [],
+                last_checked_at=risk.checked_at if risk is not None else None,
+            )
+        )
+    return routes
 
 
 def create_app(
@@ -506,12 +554,7 @@ def create_app(
         code: str,
         db: Annotated[Session, Depends(get_db)],
     ) -> LinkPreviewResponse:
-        link = db.execute(select(Link).where(Link.code == code)).scalar_one_or_none()
-        if link is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Link not found.",
-            )
+        link = load_link_or_404(db, code)
         if link.status == "deleted":
             raise HTTPException(
                 status_code=status.HTTP_410_GONE,
@@ -557,12 +600,23 @@ def create_app(
         else:
             state = "pending"
 
+        children = load_children(db, link.id)
+        changes_by_destination = [
+            (link, confirmed_changes),
+            *((child, _load_confirmed_changes(db, child.id)) for child in children),
+        ]
         now = datetime.now(UTC)
         hidden = hides_destination(link, now)
         availability = link_availability(link, now)
         continue_url: str | None = None
         if availability == "open" and link.status != "blocked":
-            has_rules = link.gate_type or link.starts_at or link.expires_at or link.max_clicks
+            has_rules = (
+                link.gate_type
+                or link.starts_at
+                or link.expires_at
+                or link.max_clicks
+                or link.has_routing
+            )
             # Visits to a link with rules must go through them, so they are checked and counted.
             continue_url = (
                 f"{cfg.base_url.rstrip('/')}/{link.code}" if has_rules else link.target_url
@@ -603,10 +657,17 @@ def create_app(
                     from_fetched_at=c.from_fetched_at,
                     to_fetched_at=c.to_fetched_at,
                     notice_worthy=c.notice_worthy,
-                    earlier_destination=c.destination_rev != link.destination_rev,
+                    earlier_destination=(
+                        c.destination_rev != destination.destination_rev
+                        or destination.status == "deleted"
+                    ),
+                    destination_url=(destination.target_url if destination.id != link.id else None),
                 )
-                for c in ([] if hidden else confirmed_changes)
+                for destination, found in ([] if hidden else changes_by_destination)
+                for c in found
             ],
+            has_routing=link.has_routing,
+            routes=[] if hidden else describe_routes(db, link, children),
             availability=availability,
             gate_type=link.gate_type,
             destination_hidden=hidden,
@@ -653,16 +714,12 @@ def create_app(
                 detail="Reason must be between 1 and 500 characters.",
             )
 
-        link = db.execute(select(Link).where(Link.code == code)).scalar_one_or_none()
-        if link is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Link not found.",
-            )
+        link = load_link_or_404(db, code)
 
         if payload.change_id is not None:
+            family = [link.id, *(c.id for c in load_children(db, link.id))]
             change = db.execute(
-                select(Change).where(Change.id == payload.change_id, Change.link_id == link.id)
+                select(Change).where(Change.id == payload.change_id, Change.link_id.in_(family))
             ).scalar_one_or_none()
             if change is None:
                 raise HTTPException(
@@ -712,6 +769,7 @@ def create_app(
 
         if link.status != "deleted":
             link.status = "deleted"
+            set_children_status(db, link, "deleted")
             db.commit()
 
         return DeleteLinkResponse(code=link.code, status=link.status)
@@ -756,7 +814,7 @@ def create_app(
             oldest_age = round(max(0.0, (now - oldest_pending).total_seconds()), 1)
 
         def _count_links(link_status: str | None = None) -> int:
-            stmt = select(func.count()).select_from(Link)
+            stmt = select(func.count()).select_from(Link).where(Link.parent_id.is_(None))
             if link_status is not None:
                 stmt = stmt.where(Link.status == link_status)
             return int(db.execute(stmt).scalar_one())
@@ -850,11 +908,10 @@ def create_app(
         code: str,
         db: Annotated[Session, Depends(get_db)],
     ) -> dict[str, str]:
-        link = db.execute(select(Link).where(Link.code == code)).scalar_one_or_none()
-        if link is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Link not found.")
+        link = load_link_or_404(db, code)
 
         link.status = "blocked"
+        set_children_status(db, link, "blocked")
         link.next_check_at = None
         for rep in db.execute(select(Report).where(Report.link_id == link.id)).scalars().all():
             rep.resolved = True
@@ -938,12 +995,13 @@ def create_app(
                 status_code=status.HTTP_200_OK,
                 preview_url=f"{cfg.web_base_url.rstrip('/')}/{link.code}+",
             )
+        route = route_visit(db, link, request)
         if not take_click(db, link):
             db.rollback()
             return unavailable_page(link, "exhausted")
         if link.max_clicks is not None:
             db.commit()
-        return deliver(db, link)
+        return deliver(db, link, route)
 
     @app.post("/{code}", tags=["redirects"])
     def open_gated_link(
@@ -978,6 +1036,7 @@ def create_app(
                 status_code=status.HTTP_403_FORBIDDEN,
             )
         # The code and the click are used together: a full link does not burn a one-time code.
+        route = route_visit(db, link, request)
         opened = take_click(db, link)
         if opened:
             db.commit()
@@ -986,7 +1045,7 @@ def create_app(
         refund_attempt(db, limits)
         if not opened:
             return unavailable_page(link, "exhausted")
-        return deliver(db, link, redirect_status=status.HTTP_303_SEE_OTHER)
+        return deliver(db, link, route, redirect_status=status.HTTP_303_SEE_OTHER)
 
     def unavailable_page(link: Link, availability: str) -> Response:
         title, message, status_code = _UNAVAILABLE_PAGES[availability]
@@ -1009,16 +1068,58 @@ def create_app(
             return None
         return unavailable_page(link, availability)
 
-    def deliver(db: Session, link: Link, *, redirect_status: int | None = None) -> Response:
+    def route_visit(db: Session, link: Link, request: Request) -> Route:
+        """Pick the destination before a click is used, so a blocked one costs nothing."""
+        if not link.has_routing:
+            return Route(link)
+        visitor = describe_visitor(
+            request,
+            get_client_ip(request, cfg.trusted_proxy_list),
+            get_geoip(cfg.geoip_db_path),
+        )
+        route = choose_route(
+            db,
+            link,
+            visitor,
+            remembered=request.cookies.get(VARIANT_COOKIE),
+            automated=is_automated_visit(request),
+        )
+        if route.destination.status == "blocked":
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail="This link is no longer available.",
+            )
+        return route
+
+    def deliver(
+        db: Session, link: Link, route: Route, *, redirect_status: int | None = None
+    ) -> Response:
+        response = answer(db, link, route.destination, redirect_status=redirect_status)
+        if route.variant is not None:
+            response.set_cookie(
+                VARIANT_COOKIE,
+                str(route.variant.destination_id),
+                max_age=VARIANT_COOKIE_AGE,
+                path=f"/{link.code}",
+                secure=cfg.base_url.lower().startswith("https://"),
+                httponly=True,
+                samesite="lax",
+            )
+        return response
+
+    def answer(
+        db: Session, link: Link, destination: Link, *, redirect_status: int | None
+    ) -> Response:
         """Answer an allowed visit: risk warning, then change notice, then the redirect."""
         web_base = cfg.web_base_url.rstrip("/")
 
         # Priority 1: High-risk warning page takes priority over the change notice.
-        latest_risk = _load_latest_risk(db, link)
+        latest_risk = _load_latest_risk(db, destination)
         if latest_risk is not None and latest_risk.level == "high":
             html_body = render_risk_warning_html(
                 code=link.code,
-                target_url=link.target_url,
+                target_url=destination.target_url,
                 level=latest_risk.level,
                 reasons=[str(r) for r in (latest_risk.reasons or [])],
                 checked_at=latest_risk.checked_at,
@@ -1031,21 +1132,21 @@ def create_app(
             )
 
         # Priority 2: Stored worker-computed net changes (API only reads them, never classifies).
-        net_notice_changes = _load_net_notice_changes(db, link.id)
+        net_notice_changes = _load_net_notice_changes(db, destination.id)
         if net_notice_changes:
             latest_snap = db.execute(
                 select(Snapshot)
                 .where(
-                    Snapshot.link_id == link.id,
+                    Snapshot.link_id == destination.id,
                     Snapshot.is_candidate.is_(False),
-                    Snapshot.destination_rev == link.destination_rev,
+                    Snapshot.destination_rev == destination.destination_rev,
                 )
                 .order_by(Snapshot.fetched_at.desc(), Snapshot.id.desc())
                 .limit(1)
             ).scalar_one_or_none()
             html_body = render_change_notice_html(
                 code=link.code,
-                target_url=link.target_url,
+                target_url=destination.target_url,
                 title=latest_snap.title if latest_snap is not None else None,
                 changes=net_notice_changes,
                 preview_url=f"{web_base}/{link.code}+",
@@ -1058,12 +1159,12 @@ def create_app(
 
         if link.redirect_type == status.HTTP_301_MOVED_PERMANENTLY:
             return RedirectResponse(
-                url=link.target_url,
+                url=destination.target_url,
                 status_code=status.HTTP_301_MOVED_PERMANENTLY,
                 headers={"Cache-Control": f"private, max-age={PERMANENT_REDIRECT_MAX_AGE}"},
             )
         return RedirectResponse(
-            url=link.target_url,
+            url=destination.target_url,
             status_code=redirect_status or status.HTTP_302_FOUND,
             headers={"Cache-Control": "no-store"},
         )

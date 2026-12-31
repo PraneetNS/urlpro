@@ -22,6 +22,14 @@ from app.accounts import (
 from app.config import Settings
 from app.db import get_db
 from app.models import Change, GateCode, Job, Link, LinkEdit, NetChange, RiskCheck, Snapshot, User
+from app.routing import (
+    RoutingRequest,
+    get_geoip,
+    load_children,
+    load_rules,
+    load_variants,
+    replace_routing,
+)
 from app.security import (
     generate_gate_code,
     hash_password,
@@ -75,6 +83,20 @@ class LinkEditItem(BaseModel):
     edited_at: datetime
 
 
+class RuleItem(BaseModel):
+    url: str
+    device: str | None
+    os: str | None
+    country: str | None
+    region: str | None
+    language: str | None
+
+
+class VariantItem(BaseModel):
+    url: str
+    weight: int
+
+
 class ManagedLinkResponse(BaseModel):
     code: str
     short_url: str
@@ -90,6 +112,8 @@ class ManagedLinkResponse(BaseModel):
     unused_gate_codes: int
     claimed: bool
     edits: list[LinkEditItem]
+    rules: list[RuleItem]
+    variants: list[VariantItem]
     warnings: list[str] = []
 
 
@@ -259,7 +283,7 @@ def _apply_gate(db: Session, link: Link, gate: GateSettings | None) -> None:
     db.execute(delete(GateCode).where(GateCode.link_id == link.id))
 
 
-def _check_permanent_allowed(link: Link) -> None:
+def _check_permanent_allowed(db: Session, link: Link) -> None:
     if link.redirect_type != 301:
         return
     blockers = [
@@ -269,7 +293,8 @@ def _check_permanent_allowed(link: Link) -> None:
             ("an expiry", link.expires_at is not None),
             ("a click cap", link.max_clicks is not None),
             ("an access gate", link.gate_type is not None),
-            ("an edited destination", link.destination_rev > 0),
+            ("routing rules", link.has_routing),
+            ("an edited destination", link.destination_rev > 0 or _was_edited(db, link)),
         )
         if present
     ]
@@ -281,6 +306,10 @@ def _check_permanent_allowed(link: Link) -> None:
                 "Use 302 instead."
             ),
         )
+
+
+def _was_edited(db: Session, link: Link) -> bool:
+    return db.execute(select(LinkEdit.id).where(LinkEdit.link_id == link.id)).first() is not None
 
 
 def _unprocessable(detail: str) -> HTTPException:
@@ -342,6 +371,29 @@ def register_link_control_routes(app: FastAPI, cfg: Settings) -> None:
             )
         return locked
 
+    def check_url(url: str) -> str:
+        try:
+            return validate_target_url(
+                url,
+                own_domains=cfg.own_domain_set,
+                blocked_shorteners=cfg.blocked_shortener_set,
+            )
+        except URLValidationError as exc:
+            raise _unprocessable(str(exc)) from exc
+
+    def count_new_destination(db: Session, link: Link) -> None:
+        """Every new destination makes the worker fetch a page, so they are limited per link."""
+        retry_after = reserve_attempt(db, [Limit("edit_link", str(link.id), 30, 3600)])
+        if retry_after is not None:
+            raise too_many_attempts(retry_after)
+
+    def refuse_if_blocked(link: Link) -> None:
+        if link.status == "blocked":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This link was blocked by an administrator and cannot be changed.",
+            )
+
     def unused_codes(db: Session, link: Link) -> int:
         return int(
             db.execute(
@@ -352,6 +404,7 @@ def register_link_control_routes(app: FastAPI, cfg: Settings) -> None:
         )
 
     def describe(db: Session, link: Link, warnings: list[str] | None = None) -> ManagedLinkResponse:
+        urls = {c.id: c.target_url for c in (link, *load_children(db, link.id))}
         return ManagedLinkResponse(
             code=link.code,
             short_url=f"{cfg.base_url.rstrip('/')}/{link.code}",
@@ -369,6 +422,21 @@ def register_link_control_routes(app: FastAPI, cfg: Settings) -> None:
             edits=[
                 LinkEditItem(old_url=e.old_url, new_url=e.new_url, edited_at=as_utc(e.edited_at))
                 for e in load_link_edits(db, link.id)
+            ],
+            rules=[
+                RuleItem(
+                    url=urls[r.destination_id],
+                    device=r.device,
+                    os=r.os,
+                    country=r.country,
+                    region=r.region,
+                    language=r.language,
+                )
+                for r in load_rules(db, link.id)
+            ],
+            variants=[
+                VariantItem(url=urls[v.destination_id], weight=v.weight)
+                for v in load_variants(db, link.id)
             ],
             warnings=warnings or [],
         )
@@ -396,30 +464,16 @@ def register_link_control_routes(app: FastAPI, cfg: Settings) -> None:
 
         new_url: str | None = None
         if "target_url" in sent:
-            try:
-                new_url = validate_target_url(
-                    payload.target_url or "",
-                    own_domains=cfg.own_domain_set,
-                    blocked_shorteners=cfg.blocked_shortener_set,
-                )
-            except URLValidationError as exc:
-                raise _unprocessable(str(exc)) from exc
+            new_url = check_url(payload.target_url or "")
             if new_url != link.target_url:
-                # Every edit makes the worker fetch a page, so edits are limited per link.
-                retry_after = reserve_attempt(db, [Limit("edit_link", str(link.id), 30, 3600)])
-                if retry_after is not None:
-                    raise too_many_attempts(retry_after)
+                count_new_destination(db, link)
         if "redirect_type" in sent and payload.redirect_type is None:
             raise _unprocessable("redirect_type must be 301 or 302.")
         if payload.expires_at is not None and payload.expires_at <= now:
             raise _unprocessable("Expiry must be in the future. To stop a link now, disable it.")
 
         link = lock(db, link)
-        if link.status == "blocked":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="This link was blocked by an administrator and cannot be changed.",
-            )
+        refuse_if_blocked(link)
 
         if "starts_at" in sent:
             link.starts_at = payload.starts_at
@@ -440,12 +494,42 @@ def register_link_control_routes(app: FastAPI, cfg: Settings) -> None:
                 warnings.append(
                     f"{link.snapshot_skip_reason} Receipts will not fetch or snapshot this link."
                 )
-        _check_permanent_allowed(link)
+        _check_permanent_allowed(db, link)
         if payload.redirect_type == 301:
             warnings.append(
                 "Browsers may remember a 301 and skip later warnings, edits and disabling."
             )
         db.commit()
+        return describe(db, link, warnings)
+
+    @app.put(
+        "/api/links/{code}/rules",
+        response_model=ManagedLinkResponse,
+        dependencies=[check_origin],
+        tags=["owner"],
+    )
+    def set_routing(
+        payload: RoutingRequest,
+        link: OwnedLink,
+        db: Annotated[Session, Depends(get_db)],
+    ) -> ManagedLinkResponse:
+        for item in (*payload.rules, *payload.variants):
+            item.url = check_url(item.url)
+        active = [c for c in load_children(db, link.id) if c.status != "deleted"]
+        known = {c.target_url for c in (link, *active)}
+        for _url in {i.url for i in (*payload.rules, *payload.variants)} - known:
+            count_new_destination(db, link)
+
+        link = lock(db, link)
+        refuse_if_blocked(link)
+        replace_routing(db, link, payload, datetime.now(UTC))
+        _check_permanent_allowed(db, link)
+        db.commit()
+        warnings = []
+        if any(r.country for r in payload.rules) and not get_geoip(cfg.geoip_db_path).available:
+            warnings.append(
+                "This server has no GeoIP database, so country and region rules do not match yet."
+            )
         return describe(db, link, warnings)
 
     @app.post(

@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     rate_limit_admin_requests: int = 10
     rate_limit_admin_window_seconds: int = 60
     trusted_proxies: str = ""
+    geoip_db_path: str = ""
     admin_token: str = ""
     removal_contact_email: str = ""
     bot_contact_url: str = ""

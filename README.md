@@ -52,6 +52,11 @@ claimed it, can manage it at `/manage/{code}`:
 - **Gates** ask for a password or a one-time code. The owner creates the codes and sends them;
   Receipts sends no email or SMS. While a gate is on, the public receipt hides the destination.
 
+- **Routing** sends visitors elsewhere by country, region, language, device or a weighted split.
+  Order: place and language, device, split test, main destination. Each destination gets its own
+  snapshot and scam check and is listed on the receipt. A split test sets one cookie per link.
+  Country rules need a local GeoIP file; see `GEOIP_DB_PATH` in `.env.example`.
+
 There is no email service, so addresses are not verified and forgotten passwords cannot be reset.
 
 ## Linting & tests

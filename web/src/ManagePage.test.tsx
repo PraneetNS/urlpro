@@ -19,6 +19,8 @@ const LINK: ManagedLink = {
   unused_gate_codes: 0,
   claimed: false,
   edits: [],
+  rules: [],
+  variants: [],
   warnings: [],
 };
 
@@ -112,6 +114,40 @@ describe("ManagePage", () => {
     fireEvent.change(screen.getByLabelText("Redirect type"), { target: { value: "301" } });
     fireEvent.click(screen.getByRole("button", { name: "Save rules" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Use 302 instead.");
+  });
+
+  it("saves routing rules and only accepts shares that total 100", async () => {
+    await open({ "PUT /api/links/Ab12Cd3/rules": { body: LINK } });
+    fireEvent.click(screen.getByRole("button", { name: "Add a rule" }));
+    fireEvent.change(screen.getByLabelText("System"), { target: { value: "ios" } });
+    fireEvent.change(screen.getByLabelText("Send to"), { target: { value: "https://a.example/" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add a rule" }));
+    fireEvent.change(screen.getAllByLabelText("Match by")[1], { target: { value: "geo" } });
+    fireEvent.change(screen.getByLabelText("Country"), { target: { value: "in" } });
+    fireEvent.change(screen.getAllByLabelText("Send to")[1], {
+      target: { value: "https://b.example/" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start a split test" }));
+    fireEvent.change(screen.getByLabelText("Destination 2"), {
+      target: { value: "https://c.example/" },
+    });
+    const save = screen.getByRole("button", { name: "Save routing" });
+    fireEvent.change(screen.getByLabelText("Share 2 (%)"), { target: { value: "40" } });
+    expect(save).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Share 1 (%)"), { target: { value: "60" } });
+    fireEvent.click(save);
+    expect(await screen.findByRole("status")).toHaveTextContent("Routing saved.");
+    const blank = { device: null, os: null, country: null, region: null, language: null };
+    expect(sent("PUT")[0].body).toEqual({
+      rules: [
+        { ...blank, url: "https://a.example/", os: "ios" },
+        { ...blank, url: "https://b.example/", country: "IN" },
+      ],
+      variants: [
+        { url: LINK.target_url, weight: 60 },
+        { url: "https://c.example/", weight: 40 },
+      ],
+    });
   });
 
   it("disables the link", async () => {

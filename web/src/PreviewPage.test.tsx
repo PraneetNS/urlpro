@@ -38,6 +38,8 @@ const BASE_PREVIEW: LinkPreviewData = {
   expires_at: null,
   max_clicks: null,
   edits: [],
+  has_routing: false,
+  routes: [],
 };
 
 describe("PreviewPage", () => {
@@ -189,8 +191,28 @@ describe("PreviewPage", () => {
     render(<PreviewPage code="Ab12Cd3" />);
     expect(await screen.findByText(/owner has disabled/i)).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "Destination history" })).toHaveTextContent(
-      "From https://example.com/firstTo https://example.com/laptop",
+      "https://example.com/first → https://example.com/laptop",
     );
     expect(screen.queryByRole("link", { name: /continue to page/i })).not.toBeInTheDocument();
+  });
+
+  it("lists every routed destination with its own risk reasons", async () => {
+    mockPreviewResponse({
+      ...BASE_PREVIEW,
+      has_routing: true,
+      routes: [
+        {
+          when: "iOS",
+          url: "https://apps.example/1",
+          risk_level: "high",
+          risk_reasons: ["Looks like another brand."],
+          last_checked_at: null,
+        },
+      ],
+    });
+    render(<PreviewPage code="Ab12Cd3" />);
+    const section = await screen.findByRole("region", { name: "Other destinations" });
+    expect(section).toHaveTextContent("https://apps.example/1");
+    expect(section).toHaveTextContent("Looks like another brand.");
   });
 });

@@ -41,12 +41,14 @@ class Link(Base):
         ),
         CheckConstraint(
             "redirect_type = 302 OR (gate_type IS NULL AND starts_at IS NULL"
-            " AND expires_at IS NULL AND max_clicks IS NULL AND destination_rev = 0)",
+            " AND expires_at IS NULL AND max_clicks IS NULL AND destination_rev = 0"
+            " AND NOT has_routing)",
             name="ck_links_permanent_plain",
         ),
         UniqueConstraint("code", name="uq_links_code"),
         Index("ix_links_next_check_at", "next_check_at"),
         Index("ix_links_owner_id", "owner_id"),
+        Index("ix_links_parent_id", "parent_id"),
     )
 
     id: Mapped[int] = mapped_column(
@@ -70,6 +72,11 @@ class Link(Base):
     owner_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
+    # Set on routed destinations, which are hidden links reached only through their parent.
+    parent_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=True
+    )
+    has_routing: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
     redirect_type: Mapped[int] = mapped_column(Integer, server_default="302", nullable=False)
     starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -310,8 +317,8 @@ class LinkEdit(Base):
     link_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
     )
-    old_url: Mapped[str] = mapped_column(Text, nullable=False)
-    new_url: Mapped[str] = mapped_column(Text, nullable=False)
+    old_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    new_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     edited_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -349,3 +356,53 @@ class AttemptCounter(Base):
     key: Mapped[str] = mapped_column(String(80), primary_key=True)
     window_start: Mapped[int] = mapped_column(BigInteger, nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class Rule(Base):
+    __tablename__ = "rules"
+    __table_args__ = (
+        CheckConstraint("kind IN ('geo', 'device')", name="ck_rules_kind"),
+        Index("ix_rules_link_id", "link_id"),
+        Index("ix_rules_destination_id", "destination_id"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    link_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
+    )
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(String(8), nullable=False)
+    device: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    os: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    country: Mapped[str | None] = mapped_column(String(2), nullable=True)
+    region: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    language: Mapped[str | None] = mapped_column(String(35), nullable=True)
+    destination_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
+    )
+
+
+class Variant(Base):
+    __tablename__ = "variants"
+    __table_args__ = (
+        CheckConstraint("weight BETWEEN 1 AND 100", name="ck_variants_weight"),
+        UniqueConstraint("link_id", "destination_id", name="uq_variants_link_destination"),
+        Index("ix_variants_destination_id", "destination_id"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    link_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
+    )
+    weight: Mapped[int] = mapped_column(Integer, nullable=False)
+    destination_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
+    )
