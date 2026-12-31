@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
-from worker.fetcher import FetchBlockedError, FetchResult
+from worker.fetcher import FetchBlockedError, FetchResult, FetchSensitiveURLError
 from worker.queue import ClaimedJob, claim_next_job, process_job
 
 
@@ -232,3 +232,64 @@ def test_successful_job_persists_snapshot_and_completes(pg_engine: Engine) -> No
     assert isinstance(snap["paragraphs"], list)
     assert len(snap["paragraphs"]) >= 1
     assert len(snap["content_hash"]) == 64
+
+
+@pytest.mark.parametrize("status_code", [403, 404, 500])
+def test_non_200_responses_are_not_stored_as_snapshots(
+    pg_engine: Engine, status_code: int
+) -> None:
+    now = datetime.now(UTC)
+    link_id, _job_id = _insert_link_and_job(pg_engine, code=f"err{status_code}1", run_at=now)
+
+    def _error_page_fetch(url: str) -> FetchResult:
+        return FetchResult(
+            final_url=url,
+            http_status=status_code,
+            content_type="text/html",
+            text=f"<html><body>Error {status_code}</body></html>",
+            byte_length=40,
+        )
+
+    job = claim_next_job(pg_engine, now=now)
+    assert job is not None
+    outcome = process_job(pg_engine, job, fetch_fn=_error_page_fetch, max_attempts=1, now=now)
+    assert outcome == "failed"
+
+    with pg_engine.connect() as conn:
+        snap_count = conn.execute(
+            text("SELECT count(*) FROM snapshots WHERE link_id = :id"), {"id": link_id}
+        ).scalar_one()
+        link_status = conn.execute(
+            text("SELECT status FROM links WHERE id = :id"), {"id": link_id}
+        ).scalar_one()
+
+    assert snap_count == 0
+    assert link_status == "active"
+
+
+def test_sensitive_redirect_records_skip_reason_and_stores_no_snapshot(pg_engine: Engine) -> None:
+    now = datetime.now(UTC)
+    link_id, job_id = _insert_link_and_job(pg_engine, code="tokr001", run_at=now)
+
+    def _sensitive_fetch(_url: str) -> FetchResult:
+        raise FetchSensitiveURLError("URL contains sensitive query parameter 'access_token'.")
+
+    job = claim_next_job(pg_engine, now=now)
+    assert job is not None
+    outcome = process_job(pg_engine, job, fetch_fn=_sensitive_fetch, now=now)
+    assert outcome == "skipped"
+
+    with pg_engine.connect() as conn:
+        snap_count = conn.execute(
+            text("SELECT count(*) FROM snapshots WHERE link_id = :id"), {"id": link_id}
+        ).scalar_one()
+        skip_reason = conn.execute(
+            text("SELECT snapshot_skip_reason FROM links WHERE id = :id"), {"id": link_id}
+        ).scalar_one()
+        job_status = conn.execute(
+            text("SELECT status FROM jobs WHERE id = :id"), {"id": job_id}
+        ).scalar_one()
+
+    assert snap_count == 0
+    assert "access_token" in skip_reason
+    assert job_status == "completed"

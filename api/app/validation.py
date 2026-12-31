@@ -87,7 +87,8 @@ def _check_ip_literal(host: str) -> bool:
         ip = ip.ipv4_mapped
 
     if (
-        ip.is_private
+        str(ip) == "168.63.129.16"
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast

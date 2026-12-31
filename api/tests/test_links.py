@@ -138,6 +138,7 @@ def test_unknown_and_blocked_links() -> None:
         "http://172.16.0.1/internal",
         "http://192.168.1.1/router",
         "http://169.254.169.254/latest/meta-data/",
+        "http://168.63.129.16/",
         "http://0.0.0.0/",
         "http://[::1]/",
         "http://[::ffff:127.0.0.1]/",

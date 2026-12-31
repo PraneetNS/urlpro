@@ -12,7 +12,13 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from worker.extractor import extract_content
-from worker.fetcher import FetchResult, fetch_url
+from worker.fetcher import (
+    FetchResult,
+    FetchSensitiveURLError,
+    FetchStatusError,
+    detect_sensitive_url_reason,
+    fetch_url,
+)
 
 logger = logging.getLogger("receipts.worker.queue")
 
@@ -199,7 +205,38 @@ def process_job(
 
     try:
         fetch_result = fetch_fn(job.target_url)
+        if fetch_result.http_status != 200:
+            raise FetchStatusError(fetch_result.http_status)
+        final_sensitive = detect_sensitive_url_reason(fetch_result.final_url)
+        if final_sensitive is not None:
+            raise FetchSensitiveURLError(final_sensitive)
         extracted = extract_content(fetch_result.text, fetch_result.content_type)
+    except FetchSensitiveURLError as exc:
+        logger.info("Skipping snapshot for link %s: %s", job.link_id, exc)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    UPDATE links
+                    SET snapshot_skip_reason = :reason
+                    WHERE id = :link_id
+                    """
+                ),
+                {"reason": str(exc)[:2000], "link_id": job.link_id},
+            )
+            conn.execute(
+                text(
+                    """
+                    UPDATE jobs
+                    SET status = 'completed',
+                        locked_at = NULL,
+                        last_error = NULL
+                    WHERE id = :job_id
+                    """
+                ),
+                {"job_id": job.id},
+            )
+        return "skipped"
     except Exception as exc:
         logger.warning("Job %s (link %s) failed: %s", job.id, job.link_id, exc)
         return fail_job(

@@ -1,5 +1,8 @@
+import asyncio
 import gzip
-from collections.abc import Iterator
+import time
+import zlib
+from collections.abc import AsyncIterator
 
 import httpx
 import pytest
@@ -8,10 +11,14 @@ from worker.fetcher import (
     MAX_BODY_BYTES,
     FetchBlockedError,
     FetchContentTypeError,
+    FetchError,
     FetchRedirectError,
+    FetchSensitiveURLError,
+    FetchStatusError,
     FetchTimeoutError,
     FetchTooLargeError,
     fetch_url,
+    fetch_url_async,
 )
 
 
@@ -31,8 +38,64 @@ def _const_resolver(*ips: str):
     return _resolve
 
 
-def _unused_transport(_request: httpx.Request) -> httpx.Response:
+async def _unused_transport(_request: httpx.Request) -> httpx.Response:
     raise AssertionError("Transport must not be called when host/URL is blocked")
+
+
+class _LocalSocketRedirectTransport(httpx.AsyncBaseTransport):
+    """Test-only transport that routes validated public-IP requests to a local TCP harness.
+
+    This exercises real OS TCP sockets (trickled headers, 1-byte trickled bodies)
+    without weakening production address blocking in fetcher.py.
+    """
+
+    def __init__(self, local_port: int) -> None:
+        self._local_port = local_port
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        reader, writer = await asyncio.open_connection("127.0.0.1", self._local_port)
+        raw_req = (
+            f"{request.method} {request.url.raw_path.decode('ascii')} HTTP/1.1\r\n"
+            f"Host: {request.headers.get('host', 'example.com')}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        writer.write(raw_req)
+        await writer.drain()
+
+        header_buf = bytearray()
+        while b"\r\n\r\n" not in header_buf:
+            chunk = await reader.read(1)
+            if not chunk:
+                break
+            header_buf.extend(chunk)
+
+        head_bytes, _, remainder = bytes(header_buf).partition(b"\r\n\r\n")
+        header_lines = head_bytes.decode("latin-1").split("\r\n")
+        status_code = int(header_lines[0].split(" ", 2)[1])
+        headers: dict[str, str] = {}
+        for line in header_lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip()] = v.strip()
+
+        class _SocketBodyStream(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                if remainder:
+                    yield remainder
+                while True:
+                    data = await reader.read(1)
+                    if not data:
+                        break
+                    yield data
+
+            async def aclose(self) -> None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+
+        return httpx.Response(status_code, headers=headers, stream=_SocketBodyStream())
 
 
 @pytest.mark.parametrize(
@@ -50,8 +113,10 @@ def _unused_transport(_request: httpx.Request) -> httpx.Response:
         "::ffff:127.0.0.1",
         "::ffff:10.0.0.5",
         "::ffff:169.254.169.254",
+        "::ffff:168.63.129.16",
         "169.254.169.254",
         "169.254.170.2",
+        "168.63.129.16",
         "100.100.100.200",
         "fd00:ec2::254",
         "0.0.0.0",
@@ -109,7 +174,7 @@ def test_pins_validated_ip_keeps_host_and_sni_and_blocks_dns_rebinding() -> None
             return ["93.184.216.34"]
         return ["127.0.0.1"]
 
-    def _handler(request: httpx.Request) -> httpx.Response:
+    async def _handler(request: httpx.Request) -> httpx.Response:
         seen_requests.append(request)
         if request.url.path == "/first":
             return _raw_response(
@@ -119,7 +184,6 @@ def test_pins_validated_ip_keeps_host_and_sni_and_blocks_dns_rebinding() -> None
             )
         return _raw_response(302, headers={"Location": "https://rebind.example/step2"})
 
-    # Single request resolves ONCE and connects directly to 93.184.216.34 with Host + SNI.
     result = fetch_url(
         "https://rebind.example/first",
         resolver=_rebinding_resolver,
@@ -131,7 +195,7 @@ def test_pins_validated_ip_keeps_host_and_sni_and_blocks_dns_rebinding() -> None
     assert seen_requests[0].headers["host"] == "rebind.example"
     assert seen_requests[0].extensions["sni_hostname"] == "rebind.example"
 
-    # Now test DNS rebinding across a redirect hop: hop 1 is public, hop 2 rebinds to 127.0.0.1.
+    # DNS rebinding across a redirect hop: hop 1 is public, hop 2 rebinds to 127.0.0.1.
     calls.clear()
     with pytest.raises(FetchBlockedError):
         fetch_url(
@@ -148,9 +212,9 @@ def test_refuses_redirect_to_private_address() -> None:
             return ["93.184.216.34"]
         return ["169.254.169.254"]
 
-    def _handler(request: httpx.Request) -> httpx.Response:
+    async def _handler(request: httpx.Request) -> httpx.Response:
         assert request.url.host == "93.184.216.34"
-        return httpx.Response(
+        return _raw_response(
             302,
             headers={"Location": "http://internal-target.example/latest/meta-data/"},
         )
@@ -164,17 +228,12 @@ def test_refuses_redirect_to_private_address() -> None:
 
 
 def test_enforces_max_5_redirects() -> None:
-    def _handler(request: httpx.Request) -> httpx.Response:
+    async def _handler(request: httpx.Request) -> httpx.Response:
         hop = int(request.url.path.strip("/") or "0")
         if hop < 5:
             return _raw_response(302, headers={"Location": f"/{hop + 1}"})
-        return _raw_response(
-            200,
-            headers={"Content-Type": "text/plain"},
-            body=b"reached",
-        )
+        return _raw_response(200, headers={"Content-Type": "text/plain"}, body=b"reached")
 
-    # 5 redirects succeed.
     res = fetch_url(
         "https://public.example/0",
         resolver=_const_resolver("93.184.216.34"),
@@ -183,9 +242,8 @@ def test_enforces_max_5_redirects() -> None:
     assert res.final_url == "https://public.example/5"
     assert res.text == "reached"
 
-    # 6 redirects fail.
-    def _infinite_redirect(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(302, headers={"Location": "/next"})
+    async def _infinite_redirect(_request: httpx.Request) -> httpx.Response:
+        return _raw_response(302, headers={"Location": "/next"})
 
     with pytest.raises(FetchRedirectError):
         fetch_url(
@@ -195,43 +253,87 @@ def test_enforces_max_5_redirects() -> None:
         )
 
 
-def test_enforces_total_10_second_deadline_across_slow_chunks() -> None:
-    now = [0.0]
+def test_hard_deadline_enforced_on_slow_dns() -> None:
+    def _slow_resolver(_host: str, _port: int) -> list[str]:
+        time.sleep(1.5)
+        return ["93.184.216.34"]
 
-    def _clock() -> float:
-        return now[0]
-
-    class _SlowStream(httpx.SyncByteStream):
-        def __iter__(self) -> Iterator[bytes]:
-            for _ in range(4):
-                now[0] += 3.5  # Each read is 3.5s (< 10s), but 3 reads = 10.5s (> 10s total).
-                yield b"chunk"
-
-    def _handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            headers={"Content-Type": "text/plain"},
-            stream=_SlowStream(),
-        )
-
+    start = time.monotonic()
     with pytest.raises(FetchTimeoutError):
         fetch_url(
-            "https://slow.example/page",
-            resolver=_const_resolver("93.184.216.34"),
-            transport=httpx.MockTransport(_handler),
-            clock=_clock,
+            "https://slow-dns.example/page",
+            resolver=_slow_resolver,
+            transport=httpx.MockTransport(_unused_transport),
+            total_deadline_seconds=0.25,
         )
+    assert time.monotonic() - start < 1.2
+
+
+def test_hard_deadline_enforced_on_trickled_headers_and_body_real_socket() -> None:
+    async def _run() -> None:
+        # 1) Trickled headers (1 byte every 40ms) over a real local TCP socket.
+        async def _trickle_headers(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                await reader.read(4096)
+                raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhello"
+                for byte in raw:
+                    writer.write(bytes([byte]))
+                    await writer.drain()
+                    await asyncio.sleep(0.04)
+            except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+                pass
+            finally:
+                writer.close()
+
+        server1 = await asyncio.start_server(_trickle_headers, "127.0.0.1", 0)
+        port1 = server1.sockets[0].getsockname()[1]
+        async with server1:
+            with pytest.raises(FetchTimeoutError):
+                await fetch_url_async(
+                    "http://trickle-headers.example/page",
+                    resolver=_const_resolver("93.184.216.34"),
+                    transport=_LocalSocketRedirectTransport(port1),
+                    total_deadline_seconds=0.3,
+                )
+
+        # 2) Fast headers, then body trickled 1 byte every 40ms over a real local TCP socket.
+        async def _trickle_body(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                await reader.read(4096)
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n")
+                await writer.drain()
+                for _ in range(50):
+                    writer.write(b"x")
+                    await writer.drain()
+                    await asyncio.sleep(0.04)
+            except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+                pass
+            finally:
+                writer.close()
+
+        server2 = await asyncio.start_server(_trickle_body, "127.0.0.1", 0)
+        port2 = server2.sockets[0].getsockname()[1]
+        async with server2:
+            with pytest.raises(FetchTimeoutError):
+                await fetch_url_async(
+                    "http://trickle-body.example/page",
+                    resolver=_const_resolver("93.184.216.34"),
+                    transport=_LocalSocketRedirectTransport(port2),
+                    total_deadline_seconds=0.3,
+                )
+
+    asyncio.run(_run())
 
 
 def test_refuses_oversized_plain_body() -> None:
     oversized = b"a" * (MAX_BODY_BYTES + 1)
 
-    def _handler(_request: httpx.Request) -> httpx.Response:
-        return _raw_response(
-            200,
-            headers={"Content-Type": "text/plain"},
-            body=oversized,
-        )
+    async def _handler(_request: httpx.Request) -> httpx.Response:
+        return _raw_response(200, headers={"Content-Type": "text/plain"}, body=oversized)
 
     with pytest.raises(FetchTooLargeError):
         fetch_url(
@@ -242,12 +344,10 @@ def test_refuses_oversized_plain_body() -> None:
 
 
 def test_refuses_compressed_gzip_bomb() -> None:
-    # 5 MiB of zeros compresses to ~5 KiB, well under 2 MiB on the wire,
-    # but exceeds 2 MiB once decompressed.
     raw_bomb = gzip.compress(b"\x00" * (5 * 1024 * 1024))
     assert len(raw_bomb) < 20_000
 
-    def _handler(_request: httpx.Request) -> httpx.Response:
+    async def _handler(_request: httpx.Request) -> httpx.Response:
         return _raw_response(
             200,
             headers={"Content-Type": "text/html", "Content-Encoding": "gzip"},
@@ -262,25 +362,254 @@ def test_refuses_compressed_gzip_bomb() -> None:
         )
 
 
-def test_allows_valid_gzip_html_within_limit() -> None:
-    payload = b"<html><head><title>Hi</title></head><body><p>Valid gzipped page.</p></body></html>"
-    compressed = gzip.compress(payload)
+def test_rejects_truncated_gzip_and_deflate_streams() -> None:
+    truncated_gzip = gzip.compress(b"Complete page content here.")[:-6]
+    truncated_deflate = zlib.compress(b"Complete page content here.")[:-6]
 
-    def _handler(_request: httpx.Request) -> httpx.Response:
+    async def _gzip_handler(_request: httpx.Request) -> httpx.Response:
         return _raw_response(
             200,
-            headers={"Content-Type": "text/html; charset=utf-8", "Content-Encoding": "gzip"},
-            body=compressed,
+            headers={"Content-Type": "text/plain", "Content-Encoding": "gzip"},
+            body=truncated_gzip,
+        )
+
+    async def _deflate_handler(_request: httpx.Request) -> httpx.Response:
+        return _raw_response(
+            200,
+            headers={"Content-Type": "text/plain", "Content-Encoding": "deflate"},
+            body=truncated_deflate,
+        )
+
+    with pytest.raises(FetchError, match="Truncated gzip"):
+        fetch_url(
+            "https://trunc.example/gzip",
+            resolver=_const_resolver("93.184.216.34"),
+            transport=httpx.MockTransport(_gzip_handler),
+        )
+
+    with pytest.raises(FetchError, match="Truncated deflate"):
+        fetch_url(
+            "https://trunc.example/deflate",
+            resolver=_const_resolver("93.184.216.34"),
+            transport=httpx.MockTransport(_deflate_handler),
+        )
+
+
+def test_handles_multi_member_gzip_and_caps_multi_member_bomb() -> None:
+    multi_ok = gzip.compress(b"first-member-") + gzip.compress(b"second-member")
+
+    async def _ok_handler(_request: httpx.Request) -> httpx.Response:
+        return _raw_response(
+            200,
+            headers={"Content-Type": "text/plain", "Content-Encoding": "gzip"},
+            body=multi_ok,
         )
 
     res = fetch_url(
-        "https://ok.example/page",
+        "https://multi.example/ok",
         resolver=_const_resolver("93.184.216.34"),
+        transport=httpx.MockTransport(_ok_handler),
+    )
+    assert res.text == "first-member-second-member"
+
+    multi_bomb = gzip.compress(b"tiny-") + gzip.compress(b"\x00" * (3 * 1024 * 1024))
+
+    async def _bomb_handler(_request: httpx.Request) -> httpx.Response:
+        return _raw_response(
+            200,
+            headers={"Content-Type": "text/plain", "Content-Encoding": "gzip"},
+            body=multi_bomb,
+        )
+
+    with pytest.raises(FetchTooLargeError):
+        fetch_url(
+            "https://multi.example/bomb",
+            resolver=_const_resolver("93.184.216.34"),
+            transport=httpx.MockTransport(_bomb_handler),
+        )
+
+
+def test_idna_encodes_hostname_for_dns_host_and_sni() -> None:
+    resolved_hosts: list[str] = []
+    seen_requests: list[httpx.Request] = []
+
+    def _resolver(host: str, _port: int) -> list[str]:
+        resolved_hosts.append(host)
+        return ["93.184.216.34"]
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        return _raw_response(200, headers={"Content-Type": "text/plain"}, body=b"ok")
+
+    res = fetch_url(
+        "https://bücher.example/page",
+        resolver=_resolver,
         transport=httpx.MockTransport(_handler),
     )
-    assert res.http_status == 200
-    assert res.content_type == "text/html"
-    assert "Valid gzipped page." in res.text
+    assert res.text == "ok"
+    assert resolved_hosts == ["xn--bcher-kva.example"]
+    assert seen_requests[0].headers["host"] == "xn--bcher-kva.example"
+    assert seen_requests[0].extensions["sni_hostname"] == "xn--bcher-kva.example"
+
+
+def test_invalid_url_unicode_and_charset_errors_raise_fetch_error() -> None:
+    # Overlong IDNA label (> 63 chars) raises UnicodeError -> FetchError.
+    with pytest.raises(FetchError):
+        fetch_url(
+            f"https://{'a' * 70}.example/page",
+            resolver=_const_resolver("93.184.216.34"),
+            transport=httpx.MockTransport(_unused_transport),
+        )
+
+    # Invalid port -> FetchError.
+    with pytest.raises(FetchError):
+        fetch_url(
+            "https://example.com:notaport/page",
+            resolver=_const_resolver("93.184.216.34"),
+            transport=httpx.MockTransport(_unused_transport),
+        )
+
+    # httpx.InvalidURL from transport -> FetchError.
+    async def _invalid_url_handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.InvalidURL("bad url")
+
+    with pytest.raises(FetchError):
+        fetch_url(
+            "https://example.com/page",
+            resolver=_const_resolver("93.184.216.34"),
+            transport=httpx.MockTransport(_invalid_url_handler),
+        )
+
+    # Unknown charset -> FetchError.
+    async def _bad_charset_handler(_request: httpx.Request) -> httpx.Response:
+        return _raw_response(
+            200,
+            headers={"Content-Type": "text/plain; charset=no-such-charset-xyz"},
+            body=b"hello",
+        )
+
+    with pytest.raises(FetchError, match="Failed to decode"):
+        fetch_url(
+            "https://example.com/charset",
+            resolver=_const_resolver("93.184.216.34"),
+            transport=httpx.MockTransport(_bad_charset_handler),
+        )
+
+    # Invalid UTF-8 bytes -> FetchError.
+    async def _bad_utf8_handler(_request: httpx.Request) -> httpx.Response:
+        return _raw_response(
+            200,
+            headers={"Content-Type": "text/plain; charset=utf-8"},
+            body=b"\xff\xfe\xfd",
+        )
+
+    with pytest.raises(FetchError, match="Failed to decode"):
+        fetch_url(
+            "https://example.com/utf8",
+            resolver=_const_resolver("93.184.216.34"),
+            transport=httpx.MockTransport(_bad_utf8_handler),
+        )
+
+
+def test_tries_validated_addresses_ipv4_first_and_falls_back() -> None:
+    attempted_hosts: list[str] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        attempted_hosts.append(request.url.host)
+        if request.url.host == "93.184.216.34":
+            raise httpx.ConnectError("Connection refused")
+        return _raw_response(200, headers={"Content-Type": "text/plain"}, body=b"fallback-ok")
+
+    res = fetch_url(
+        "https://multi-ip.example/page",
+        resolver=_const_resolver("2606:2800:220:1::1", "93.184.216.34", "93.184.216.35"),
+        transport=httpx.MockTransport(_handler),
+    )
+    assert res.text == "fallback-ok"
+    assert attempted_hosts == ["93.184.216.34", "93.184.216.35"]
+
+
+def test_new_client_per_redirect_hop_prevents_cookie_and_connection_reuse() -> None:
+    transport_creations = 0
+    seen_requests: list[httpx.Request] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        if request.headers["host"] == "host-a.example":
+            return _raw_response(
+                302,
+                headers={
+                    "Location": "https://host-b.example/final",
+                    "Set-Cookie": "session=should-not-leak; Path=/",
+                },
+            )
+        return _raw_response(200, headers={"Content-Type": "text/plain"}, body=b"isolated")
+
+    def _factory() -> httpx.AsyncBaseTransport:
+        nonlocal transport_creations
+        transport_creations += 1
+        return httpx.MockTransport(_handler)
+
+    res = fetch_url(
+        "https://host-a.example/start",
+        resolver=_const_resolver("93.184.216.34"),
+        transport_factory=_factory,
+    )
+    assert res.text == "isolated"
+    assert transport_creations == 2
+    assert len(seen_requests) == 2
+    assert seen_requests[0].headers["host"] == "host-a.example"
+    assert seen_requests[0].extensions["sni_hostname"] == "host-a.example"
+    assert seen_requests[1].headers["host"] == "host-b.example"
+    assert seen_requests[1].extensions["sni_hostname"] == "host-b.example"
+    assert "cookie" not in {k.lower() for k in seen_requests[1].headers.keys()}
+
+
+@pytest.mark.parametrize("status_code", [403, 404, 500, 502, 204])
+def test_only_http_200_is_accepted(status_code: int) -> None:
+    async def _handler(_request: httpx.Request) -> httpx.Response:
+        return _raw_response(
+            status_code,
+            headers={"Content-Type": "text/html"},
+            body=b"<html><body>Error page</body></html>",
+        )
+
+    with pytest.raises(FetchStatusError) as exc_info:
+        fetch_url(
+            "https://status.example/page",
+            resolver=_const_resolver("93.184.216.34"),
+            transport=httpx.MockTransport(_handler),
+        )
+    assert exc_info.value.status_code == status_code
+
+
+def test_refuses_sensitive_tokens_on_initial_and_redirect_target() -> None:
+    # Initial URL with token -> refused before any fetch.
+    with pytest.raises(FetchSensitiveURLError):
+        fetch_url(
+            "https://public.example/doc?api_key=supersecret",
+            resolver=_const_resolver("93.184.216.34"),
+            transport=httpx.MockTransport(_unused_transport),
+        )
+
+    # Clean URL redirects to sensitive URL -> hop 2 must NEVER be fetched.
+    request_count = 0
+
+    async def _handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+        return _raw_response(
+            302,
+            headers={"Location": "https://public.example/callback?access_token=secret123"},
+        )
+
+    with pytest.raises(FetchSensitiveURLError):
+        fetch_url(
+            "https://public.example/clean",
+            resolver=_const_resolver("93.184.216.34"),
+            transport=httpx.MockTransport(_handler),
+        )
+    assert request_count == 1
 
 
 @pytest.mark.parametrize(
@@ -296,8 +625,8 @@ def test_allows_valid_gzip_html_within_limit() -> None:
 def test_refuses_non_html_and_non_text_content_types(content_type: str | None) -> None:
     headers = {"Content-Type": content_type} if content_type is not None else {}
 
-    def _handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, headers=headers, content=b"binary-data")
+    async def _handler(_request: httpx.Request) -> httpx.Response:
+        return _raw_response(200, headers=headers, body=b"binary-data")
 
     with pytest.raises(FetchContentTypeError):
         fetch_url(
@@ -311,7 +640,7 @@ def test_ignores_environment_proxy_settings(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9999")
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9999")
 
-    def _handler(request: httpx.Request) -> httpx.Response:
+    async def _handler(request: httpx.Request) -> httpx.Response:
         assert request.url.host == "93.184.216.34"
         return _raw_response(200, headers={"Content-Type": "text/plain"}, body=b"direct")
 
