@@ -40,6 +40,7 @@ RESERVED_CODES = frozenset(
         "privacy",
         "redoc",
         "removal",
+        "reset",
         "robots",
         "sitemap",
         "static",

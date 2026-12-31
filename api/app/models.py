@@ -629,3 +629,18 @@ class BioPage(Base):
     items: Mapped[list[dict[str, Any]]] = _json()
     blocked: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
     created_at: Mapped[datetime] = _created()
+
+
+class PasswordReset(Base):
+    """A single-use token sent by email. Only its hash is stored."""
+
+    __tablename__ = "password_resets"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_password_resets_token_hash"),
+        Index("ix_password_resets_user_id", "user_id"),
+    )
+
+    id: Mapped[int] = _pk()
+    user_id: Mapped[int] = _user_fk()
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

@@ -1,5 +1,5 @@
 from functools import lru_cache
-from typing import Self
+from typing import Literal, Self
 from urllib.parse import urlparse
 
 from pydantic import model_validator
@@ -44,6 +44,13 @@ class Settings(BaseSettings):
     rate_limit_admin_window_seconds: int = 60
     trusted_proxies: str = ""
     geoip_db_path: str = ""
+    # Any SMTP provider. Without a host, password reset is turned off.
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_security: Literal["starttls", "tls", "none"] = "starttls"
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
     redis_url: str = ""
     # Only turn edge caching on together with a purge endpoint (Cloudflare's format).
     edge_cache_seconds: int = 0
@@ -58,6 +65,14 @@ class Settings(BaseSettings):
     def _edge_cache_needs_purge(self) -> Self:
         if self.edge_cache_seconds and not (self.edge_purge_url and self.edge_purge_token):
             raise ValueError("EDGE_CACHE_SECONDS needs EDGE_PURGE_URL and EDGE_PURGE_TOKEN.")
+        return self
+
+    @model_validator(mode="after")
+    def _smtp_is_complete(self) -> Self:
+        if self.smtp_host and "@" not in self.smtp_from:
+            raise ValueError("SMTP_FROM must be an email address when SMTP_HOST is set.")
+        if bool(self.smtp_username) != bool(self.smtp_password):
+            raise ValueError("Set both SMTP_USERNAME and SMTP_PASSWORD, or neither.")
         return self
 
     @property
@@ -109,6 +124,9 @@ class Settings(BaseSettings):
 
         if self.bot_contact_url and ".invalid" in self.bot_contact_url.lower():
             errors.append("BOT_CONTACT_URL must not use a .invalid address in production.")
+
+        if self.smtp_host and self.smtp_security == "none":
+            errors.append("SMTP_SECURITY must be starttls or tls in production.")
 
         if errors:
             raise ValueError("Invalid production configuration: " + " ".join(errors))

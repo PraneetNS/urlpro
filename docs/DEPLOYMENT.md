@@ -173,6 +173,37 @@ git checkout <the version you noted>
 
 ## 7. Optional features
 
+### Password reset by email
+
+Without this, people who forget their password lose their account. Any provider with SMTP works,
+such as Resend, Postmark, Amazon SES or Mailgun.
+
+1. Add your domain at the provider and create the SPF and DKIM DNS records it asks for. Without
+   them, the emails are likely to land in spam.
+2. Copy its SMTP details into `.env.prod`:
+
+   ```
+   SMTP_HOST=smtp.example.com
+   SMTP_PORT=587
+   SMTP_SECURITY=starttls
+   SMTP_USERNAME=...
+   SMTP_PASSWORD=...
+   SMTP_FROM=ShortTrace <no-reply@links.example.com>
+   ```
+
+   Some hosting companies block outgoing mail ports. If the test below times out, try the
+   provider's other port, or ask your host to open it.
+3. Apply it and send yourself a test:
+
+   ```bash
+   ./scripts/prod up -d
+   ./scripts/prod exec api uv run --frozen --no-dev python -m app.mailer you@example.com
+   ```
+
+The sign-in page then shows "Forgot password?". You get an alert if emails cannot be sent.
+
+### Others
+
 - **Custom domains**: users add them at `/developer`. Their DNS must point to this server. The
   certificate is issued on the first visit.
 - **Country rules**: put a MaxMind-format city database in `./geoip` and set `GEOIP_DB_PATH`.
@@ -205,8 +236,8 @@ Check the licence of any GeoIP database or feed first. Apply changes to `.env.pr
 - [ ] The test alert arrived
 - [ ] Backups reach the other storage, and `restore_db.sh --check` passed
 - [ ] `.env.prod` and the rclone passwords are in a password manager
+- [ ] A password reset email arrives, and not in the spam folder
 - [ ] The removal address is read by someone
 - [ ] Only ports 22, 80 and 443 are open
 
-Known limits: there is no email service, so users cannot reset a forgotten password. Everything runs
-on one server, so if it is down, so are your links.
+Known limit: everything runs on one server, so if it is down, so are your links.

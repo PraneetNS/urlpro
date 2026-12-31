@@ -67,7 +67,9 @@ The account page can change the password, which signs out every other browser, a
 account. The owner chooses whether links are erased or keep working without an owner. Links on
 custom domains always go, and blocked links stay blocked.
 
-There is no email service, so addresses are not verified and forgotten passwords cannot be reset.
+Forgotten passwords can be reset by email once the `SMTP_` settings in `.env.example` point at an
+email provider. A reset also revokes the account's API tokens. Email addresses are not verified at
+sign-up.
 
 ## Pages, cards and threat feeds
 

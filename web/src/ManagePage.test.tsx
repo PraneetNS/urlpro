@@ -278,6 +278,55 @@ describe("AccountPage security", () => {
   });
 });
 
+describe("Password reset", () => {
+  it("is offered only when the server can send email", async () => {
+    window.history.pushState({}, "", "/account");
+    serve({ "GET /api/info": { body: { password_reset: false } } });
+    render(<App />);
+    await screen.findByRole("button", { name: "I need an account" });
+    await waitFor(() => expect(requests.some((r) => r.path === "/api/info")).toBe(true));
+    expect(screen.queryByRole("button", { name: "Forgot password?" })).not.toBeInTheDocument();
+  });
+
+  it("asks for a reset link", async () => {
+    window.history.pushState({}, "", "/account");
+    serve({
+      "GET /api/info": { body: { password_reset: true } },
+      "POST /api/auth/forgot": { status: 202, body: { accepted: true } },
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Forgot password?" }));
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ada@example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: "Email me a reset link" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "If an account uses ada@example.com",
+    );
+    expect(sent("POST")[0].body).toEqual({ email: "ada@example.com" });
+  });
+
+  it("uses the token from the link and hides it from the address bar", async () => {
+    window.history.pushState({}, "", "/reset#token=secret-token");
+    serve({ "POST /api/auth/reset": { body: { email: "ada@example.com" } } });
+    render(<App />);
+    expect(window.location.href).not.toContain("secret-token");
+    fireEvent.change(screen.getByLabelText("New password"), {
+      target: { value: "a new password" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save new password" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Password changed");
+    expect(sent("POST")[0].body).toEqual({
+      token: "secret-token",
+      new_password: "a new password",
+    });
+  });
+
+  it("explains a link without a token", () => {
+    window.history.pushState({}, "", "/reset");
+    render(<App />);
+    expect(screen.getByText("This link is incomplete")).toBeInTheDocument();
+  });
+});
+
 it("reads codes from links and round-trips local times", () => {
   for (const input of ["Ab12Cd3", " https://rcpt.example/Ab12Cd3 ", "rcpt.example/Ab12Cd3+"]) {
     expect(parseCode(input)).toBe("Ab12Cd3");

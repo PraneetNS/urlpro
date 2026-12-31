@@ -210,3 +210,23 @@ def test_one_ipv6_network_counts_as_one_visitor(engine: Engine) -> None:
         for i in range(1, 4)
     ]
     assert results == [201, 201, 429]
+
+
+def test_reset_token_works_once_under_parallel_use(engine: Engine) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from app.models import PasswordReset, User
+    from app.security import hash_token
+
+    token = os.urandom(16).hex()
+    with Session(engine) as db:
+        user = User(email=f"{token}@example.com", password_hash="x")
+        db.add(user)
+        db.flush()
+        expires_at = datetime.now(UTC) + timedelta(hours=1)
+        db.add(PasswordReset(user_id=user.id, token_hash=hash_token(token), expires_at=expires_at))
+        db.commit()
+    clients = _clients(engine, _new_ip())
+    body = {"token": token, "new_password": "a brand new password"}
+    results = _together(8, lambda i: clients[i % 4].post("/api/auth/reset", json=body).status_code)
+    assert results == {200: 1, 400: 7}

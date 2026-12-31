@@ -70,7 +70,8 @@ export function PrivacyPage() {
           <p style={{ margin: 0, color: "#334155" }}>
             You can create links without an account. If you make one, we store your email address
             and a hash of your password, and set one sign-in cookie that lasts up to 30 days. You
-            can delete your account on the account page. Copies in our database backups
+            can delete your account on the account page. If you reset or change your password,
+            our email provider delivers a message to your address. Copies in our database backups
             disappear when those backups expire.
             ShortTrace does not snapshot URLs that contain tokens, keys, or secrets in query
             parameters or fragments. Owner tokens, link passwords and one-time codes are stored

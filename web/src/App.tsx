@@ -7,6 +7,7 @@ import { ManagePage } from "./ManagePage";
 import { PagesPage } from "./PagesPage";
 import { PreviewPage } from "./PreviewPage";
 import { PrivacyPage } from "./PrivacyPage";
+import { ResetPage } from "./ResetPage";
 import { StatsPage } from "./StatsPage";
 
 interface CreatedLink {
@@ -38,6 +39,9 @@ export function App() {
   }
   if (path === "/developer" || path === "/developer/") {
     return <DeveloperPage />;
+  }
+  if (path === "/reset" || path === "/reset/") {
+    return <ResetPage />;
   }
   if (path === "/pages" || path === "/pages/") {
     return <PagesPage />;

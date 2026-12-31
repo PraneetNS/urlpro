@@ -56,6 +56,7 @@ from app.links import (
     create_link as create_new_link,
 )
 from app.logging_utils import configure_structured_logging
+from app.mailer import Mailer
 from app.models import (
     BioPage,
     Change,
@@ -231,6 +232,7 @@ class AdminMetricsResponse(BaseModel):
 class PublicInfoResponse(BaseModel):
     removal_contact_email: str
     bot_contact_url: str
+    password_reset: bool
 
 
 def _load_confirmed_changes(db: Session, link_id: int) -> list[NoticeChangeItem]:
@@ -360,6 +362,7 @@ def create_app(
     code_generator: Callable[[], str] = generate_code,
     alert_notifier: AlertNotifier | None = None,
     hot_cache: HotCache | None = None,
+    mailer: Mailer | None = None,
     txt_lookup: TxtLookup = lookup_txt,
 ) -> FastAPI:
     cfg = settings or get_settings()
@@ -368,6 +371,7 @@ def create_app(
     alerts = alert_notifier or AlertNotifier(cfg.alert_webhook_url, service="api")
 
     cache = hot_cache or HotCache(cfg, alerts)
+    mail = mailer or Mailer(cfg, alerts)
 
     app = FastAPI(title="ShortTrace API", version="0.1.0")
 
@@ -478,7 +482,7 @@ def create_app(
             content={"status": "ok", "service": "api", "database": "ok"},
         )
 
-    register_account_routes(app, cfg, cache)
+    register_account_routes(app, cfg, cache, mail)
     register_link_control_routes(app, cfg, cache)
     register_bio_page_routes(app, cfg)
     register_developer_routes(app, cfg, code_generator=code_generator, txt_lookup=txt_lookup)
@@ -488,6 +492,7 @@ def create_app(
         return PublicInfoResponse(
             removal_contact_email=cfg.removal_contact_email,
             bot_contact_url=cfg.bot_contact_url,
+            password_reset=mail.enabled,
         )
 
     @app.post(

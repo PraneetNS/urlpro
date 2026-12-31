@@ -154,6 +154,7 @@ EXPECTED_TABLES: dict[str, set[str]] = {
     "threat_feeds": {"name", "last_attempt_at", "last_success_at", "last_error", "entry_count"},
     "threat_entries": {"feed", "value_hash"},
     "bio_pages": {"id", "user_id", "slug", "title", "bio", "items", "blocked", "created_at"},
+    "password_resets": {"id", "user_id", "token_hash", "expires_at"},
     "attempt_counters": {"key", "window_start", "attempts"},
 }
 
@@ -173,6 +174,6 @@ def test_alembic_has_single_head_revision() -> None:
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
     assert len(heads) == 1
-    assert heads[0] == "0013_pages_threat_feeds"
+    assert heads[0] == "0014_password_resets"
     for rev in script.walk_revisions():
         assert len(rev.revision) <= 32, f"Revision ID exceeds VARCHAR(32): {rev.revision}"

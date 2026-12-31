@@ -125,12 +125,20 @@ export function AccountPage() {
 }
 
 function SignInForm({ onSignedIn }: { onSignedIn: () => Promise<void> }) {
-  const [mode, setMode] = useState<"login" | "register">("login");
+  const [mode, setMode] = useState<"login" | "register" | "forgot">("login");
+  const [canReset, setCanReset] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const registering = mode === "register";
+
+  useEffect(() => {
+    api<{ password_reset?: boolean }>("/api/info").then(
+      (info) => setCanReset(info.password_reset === true),
+      () => setCanReset(false),
+    );
+  }, []);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -144,6 +152,10 @@ function SignInForm({ onSignedIn }: { onSignedIn: () => Promise<void> }) {
     } finally {
       setBusy(false);
     }
+  }
+
+  if (mode === "forgot") {
+    return <ForgotForm initialEmail={email} onBack={() => setMode("login")} />;
   }
 
   return (
@@ -179,8 +191,10 @@ function SignInForm({ onSignedIn }: { onSignedIn: () => Promise<void> }) {
       </label>
       {registering && (
         <p className="rcpt-meta">
-          At least 10 characters. We cannot reset a forgotten password yet, so keep it somewhere
-          you can find it.
+          At least 10 characters.{" "}
+          {canReset
+            ? "If you forget it, we can email you a link to reset it."
+            : "We cannot reset a forgotten password, so keep it somewhere you can find it."}
         </p>
       )}
       {error && (
@@ -200,6 +214,65 @@ function SignInForm({ onSignedIn }: { onSignedIn: () => Promise<void> }) {
         }}
       >
         {registering ? "I already have an account" : "I need an account"}
+      </button>
+      {canReset && !registering && (
+        <button type="button" className="rcpt-btn" onClick={() => setMode("forgot")}>
+          Forgot password?
+        </button>
+      )}
+    </form>
+  );
+}
+
+function ForgotForm({ initialEmail, onBack }: { initialEmail: string; onBack: () => void }) {
+  const [email, setEmail] = useState(initialEmail);
+  const [sent, setSent] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setError(null);
+    try {
+      await api("/api/auth/forgot", { method: "POST", body: { email } });
+      setSent(true);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  return (
+    <form onSubmit={submit} className="rcpt-card rcpt-form">
+      <h1 className="rcpt-title">Reset your password</h1>
+      {sent ? (
+        <p role="status">
+          If an account uses {email}, a reset link is on its way. It works for one hour. Check your
+          spam folder if you do not see it.
+        </p>
+      ) : (
+        <>
+          <label>
+            Email
+            <input
+              className="rcpt-input"
+              type="email"
+              autoComplete="email"
+              required
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+            />
+          </label>
+          {error && (
+            <p role="alert" className="rcpt-error">
+              {error}
+            </p>
+          )}
+          <button type="submit" className="rcpt-btn rcpt-btn-primary">
+            Email me a reset link
+          </button>
+        </>
+      )}
+      <button type="button" className="rcpt-btn" onClick={onBack}>
+        Back to sign in
       </button>
     </form>
   );

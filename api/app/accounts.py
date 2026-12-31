@@ -6,7 +6,16 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+    status,
+)
 from pydantic import BaseModel
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
@@ -17,13 +26,15 @@ from app.db import get_db
 from app.erasure import delete_account
 from app.hot_cache import HotCache
 from app.links import link_url, load_link_or_404
-from app.models import ApiToken, Link, User, UserSession
+from app.mailer import Mailer, password_changed_email, reset_email
+from app.models import ApiToken, Link, PasswordReset, User, UserSession
 from app.rate_limit import get_client_ip
 from app.security import hash_password, hash_token, verify_owner_token, verify_password
 from app.throttle import Limit, client_subject, refund_attempt, reserve_attempt
 
 SESSION_COOKIE = "rcpt_session"
 SESSION_LIFETIME = timedelta(days=30)
+RESET_LIFETIME = timedelta(hours=1)
 MIN_PASSWORD_LENGTH = 10
 MAX_PASSWORD_LENGTH = 256
 
@@ -43,6 +54,15 @@ class CredentialsRequest(BaseModel):
 
 class PasswordChangeRequest(BaseModel):
     current_password: str
+    new_password: str
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str
     new_password: str
 
 
@@ -222,7 +242,7 @@ def _confirm_password(db: Session, user: User, password: str) -> None:
     refund_attempt(db, limits)
 
 
-def register_account_routes(app: FastAPI, cfg: Settings, cache: HotCache) -> None:
+def register_account_routes(app: FastAPI, cfg: Settings, cache: HotCache, mail: Mailer) -> None:
     check_origin = Depends(build_origin_check(cfg))
     secure_cookie = cfg.base_url.lower().startswith("https://")
 
@@ -346,15 +366,101 @@ def register_account_routes(app: FastAPI, cfg: Settings, cache: HotCache) -> Non
     def change_password(
         payload: PasswordChangeRequest,
         response: Response,
+        tasks: BackgroundTasks,
         user: Annotated[User, Depends(require_session_user)],
         db: Annotated[Session, Depends(get_db)],
     ) -> UserResponse:
         """Change the password and sign out every other browser."""
         _check_new_password(payload.new_password)
         _confirm_password(db, user, payload.current_password)
-        user.password_hash = hash_password(payload.new_password)
-        db.execute(delete(UserSession).where(UserSession.user_id == user.id))
+        _replace_password(db, response, tasks, user, payload.new_password)
+        return UserResponse(email=user.email)
+
+    def _replace_password(
+        db: Session, response: Response, tasks: BackgroundTasks, user: User, password: str
+    ) -> None:
+        user.password_hash = hash_password(password)
+        # Every other browser and every reset link still in a mailbox stops working.
+        for model in (UserSession, PasswordReset):
+            db.execute(delete(model).where(model.user_id == user.id))
         _start_session(db, response, user)
+        tasks.add_task(mail.send, user.email, *password_changed_email(cfg))
+
+    @app.post(
+        "/api/auth/forgot",
+        status_code=status.HTTP_202_ACCEPTED,
+        dependencies=[check_origin],
+        tags=["accounts"],
+    )
+    def forgot_password(
+        payload: ForgotPasswordRequest,
+        request: Request,
+        tasks: BackgroundTasks,
+        db: Annotated[Session, Depends(get_db)],
+    ) -> dict[str, bool]:
+        """Email a reset link. The answer is the same whether or not the account exists."""
+        if not mail.enabled:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Password reset is not set up on this server.",
+            )
+        email = payload.email.strip().lower().replace("\x00", "")
+        ip = client_subject(get_client_ip(request, cfg.trusted_proxy_list))
+        # The second limit keeps strangers from flooding someone's mailbox.
+        limits = [Limit("forgot_ip", ip, 10, 3600), Limit("forgot_email", email, 3, 3600)]
+        retry_after = reserve_attempt(db, limits)
+        if retry_after is not None:
+            raise too_many_attempts(retry_after)
+
+        now = datetime.now(UTC)
+        db.execute(delete(PasswordReset).where(PasswordReset.expires_at <= now))
+        user = db.execute(select(User).where(User.email == email)).scalar_one_or_none()
+        if user is not None:
+            token = secrets.token_urlsafe(32)
+            db.add(
+                PasswordReset(
+                    user_id=user.id, token_hash=hash_token(token), expires_at=now + RESET_LIFETIME
+                )
+            )
+            minutes = int(RESET_LIFETIME.total_seconds() // 60)
+            # Sent after the response, so its timing does not reveal that the account exists.
+            tasks.add_task(mail.send, user.email, *reset_email(cfg, token, minutes))
+        db.commit()
+        return {"accepted": True}
+
+    @app.post(
+        "/api/auth/reset",
+        response_model=UserResponse,
+        dependencies=[check_origin],
+        tags=["accounts"],
+    )
+    def reset_password(
+        payload: ResetPasswordRequest,
+        response: Response,
+        tasks: BackgroundTasks,
+        db: Annotated[Session, Depends(get_db)],
+    ) -> UserResponse:
+        """Set a new password with a token from the email, and sign in."""
+        _check_new_password(payload.new_password)
+        # Deleting the token is what uses it up, so two parallel requests cannot both succeed.
+        user_id = db.execute(
+            delete(PasswordReset)
+            .where(
+                PasswordReset.token_hash == hash_token(payload.token),
+                PasswordReset.expires_at > datetime.now(UTC),
+            )
+            .returning(PasswordReset.user_id)
+        ).scalar_one_or_none()
+        if user_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This reset link has expired or was already used. Ask for a new one.",
+            )
+        user = db.get_one(User, user_id)
+        # Addresses are not verified at sign-up. If a stranger opened this account with someone
+        # else's address, their API tokens must not outlive the real owner's reset.
+        db.execute(delete(ApiToken).where(ApiToken.user_id == user.id))
+        _replace_password(db, response, tasks, user, payload.new_password)
         return UserResponse(email=user.email)
 
     @app.post(
