@@ -56,8 +56,9 @@ _NOISE_LINE_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     # Stock counters (e.g. "Only 3 left in stock", "14 units remaining")
+    # Note: plain "In stock" / "Out of stock" is an availability change, NOT noise.
     re.compile(
-        r"^(?:only\s+)?\d[\d,]*\s+(?:left\s+in\s+stock|in\s+stock|units?\s+(?:left|remaining)|"
+        r"^(?:only\s+)?\d[\d,]*\s+(?:left\s+in\s+stock|units?\s+(?:left|remaining)|"
         r"items?\s+(?:left|remaining)|available\s+now)\.?$",
         re.IGNORECASE,
     ),
@@ -92,6 +93,25 @@ _NUMBER_RE = re.compile(
     r"|\b\d+(?:\.\d+)?%"
     r"|\b\d+(?:\.\d+)?\b"
 )
+_PERCENTAGE_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:%|percent\b)", re.IGNORECASE)
+_DURATION_LIMIT_RE = re.compile(
+    r"\b(?:\d[\d,]*(?:\.\d+)?|zero|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)\s+"
+    r"(?:sec(?:ond)?s?|min(?:ute)?s?|hrs?|hours?|days?|weeks?|months?|years?|"
+    r"gb|tb|mb|kb|seats?|users?|devices?|accounts?|projects?|requests?|calls?|"
+    r"times?|tries|attempts?|km|miles?|gbps|mbps)\b"
+    r"|\b(?:up\s+to|max(?:imum)?|min(?:imum)?|limit(?:ed)?\s+to|at\s+most|at\s+least)\s+"
+    r"(?:\d[\d,]*(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"twenty|thirty|fifty|hundred)\b",
+    re.IGNORECASE,
+)
+_AVAILABILITY_RE = re.compile(
+    r"\b(?:in\s+stock|out\s+of\s+stock|sold\s+out|currently\s+unavailable|"
+    r"temporarily\s+out\s+of\s+stock|back\s+in\s+stock|no\s+longer\s+available|"
+    r"available\s+now|pre-?order|discontinued)\b",
+    re.IGNORECASE,
+)
 _NUMBER_WORD_RE = re.compile(
     r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|"
     r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
@@ -102,6 +122,19 @@ _NUMBER_WORD_RE = re.compile(
 _OBLIGATION_RE = re.compile(
     r"\b(?:must|shall|will|may|should|required|mandatory|optional|obligated|entitled)\b",
     re.IGNORECASE,
+)
+
+NOTICE_WORTHY_KINDS: frozenset[str] = frozenset(
+    {
+        "price",
+        "percentage",
+        "duration",
+        "date",
+        "negation",
+        "obligation",
+        "availability",
+        "removed",
+    }
 )
 
 # Dates: ISO, DD/MM/YYYY, Month DD, YYYY, DD Month YYYY, Q1 2026, FY 2026-27.
@@ -234,6 +267,27 @@ def extract_numbers(text: str) -> Counter[str]:
     return counts
 
 
+def extract_percentages(text: str) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for match in _PERCENTAGE_RE.finditer(text):
+        counts[_clean_text(match.group(0)).lower()] += 1
+    return counts
+
+
+def extract_durations_and_limits(text: str) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for match in _DURATION_LIMIT_RE.finditer(text):
+        counts[_clean_text(match.group(0)).lower()] += 1
+    return counts
+
+
+def extract_availability(text: str) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for match in _AVAILABILITY_RE.finditer(text):
+        counts[_clean_text(match.group(0)).lower()] += 1
+    return counts
+
+
 def extract_obligations(text: str) -> Counter[str]:
     counts: Counter[str] = Counter()
     for match in _OBLIGATION_RE.finditer(text):
@@ -261,17 +315,29 @@ def _classify_edit(
     *,
     embed_fn: EmbedFn,
 ) -> DetectedChange:
-    dates_changed = extract_dates(before) != extract_dates(after)
     currency_changed = extract_currency_amounts(before) != extract_currency_amounts(after)
-    numbers_changed = extract_numbers(before) != extract_numbers(after)
+    percentage_changed = extract_percentages(before) != extract_percentages(after)
+    duration_changed = extract_durations_and_limits(before) != extract_durations_and_limits(after)
+    dates_changed = extract_dates(before) != extract_dates(after)
+    availability_changed = extract_availability(before) != extract_availability(after)
     negation_changed = extract_negations(before) != extract_negations(after)
     obligation_changed = extract_obligations(before) != extract_obligations(after)
+    numbers_changed = extract_numbers(before) != extract_numbers(after)
 
-    if currency_changed or numbers_changed:
-        kind = "number"
+    if currency_changed:
+        kind = "price"
+        importance = "high"
+    elif percentage_changed:
+        kind = "percentage"
+        importance = "high"
+    elif duration_changed:
+        kind = "duration"
         importance = "high"
     elif dates_changed:
         kind = "date"
+        importance = "high"
+    elif availability_changed:
+        kind = "availability"
         importance = "high"
     elif negation_changed:
         kind = "negation"
@@ -279,6 +345,9 @@ def _classify_edit(
     elif obligation_changed:
         kind = "obligation"
         importance = "high"
+    elif numbers_changed:
+        kind = "number"
+        importance = "medium"
     else:
         kind = "edited"
         # Use multilingual CPU embeddings ONLY to rank rewrite importance — never to dismiss.

@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    JSON,
     BigInteger,
     Boolean,
     CheckConstraint,
@@ -58,18 +59,24 @@ class Snapshot(Base):
     __tablename__ = "snapshots"
     __table_args__ = (Index("ix_snapshots_link_id_fetched_at", "link_id", "fetched_at"),)
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
     link_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
     )
     fetched_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=text("now()"), nullable=False
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     final_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     title: Mapped[str | None] = mapped_column(Text, nullable=True)
     paragraphs: Mapped[list[Any]] = mapped_column(
-        JSONB, server_default=text("'[]'::jsonb"), nullable=False
+        JSONB().with_variant(JSON, "sqlite"),
+        server_default=text("'[]'"),
+        nullable=False,
     )
     content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     is_candidate: Mapped[bool] = mapped_column(
@@ -84,7 +91,11 @@ class Change(Base):
         Index("ix_changes_link_id", "link_id"),
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
     link_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
     )
@@ -127,13 +138,20 @@ class Report(Base):
     __tablename__ = "reports"
     __table_args__ = (Index("ix_reports_link_id", "link_id"),)
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
     link_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
     )
+    change_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("changes.id", ondelete="SET NULL"), nullable=True
+    )
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=text("now()"), nullable=False
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     resolved: Mapped[bool] = mapped_column(
         Boolean, server_default=text("false"), nullable=False

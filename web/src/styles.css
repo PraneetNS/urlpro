@@ -1,0 +1,181 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: #f8fafc;
+  color: #0f172a;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  line-height: 1.5;
+  overflow-x: hidden;
+}
+
+.rcpt-container {
+  width: 100%;
+  max-width: 38rem;
+  margin: 0 auto;
+  padding: 1.25rem 1rem 2.5rem;
+}
+
+.rcpt-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+  flex-wrap: wrap;
+}
+
+.rcpt-brand {
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: #0f172a;
+  text-decoration: none;
+  margin: 0;
+}
+
+.rcpt-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+}
+
+.rcpt-pill-pending {
+  background: #e2e8f0;
+  color: #334155;
+}
+
+.rcpt-pill-unchanged {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.rcpt-pill-changed {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.rcpt-pill-dead {
+  background: #ffedd5;
+  color: #9a3412;
+}
+
+.rcpt-pill-blocked {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.rcpt-pill-skipped {
+  background: #e0e7ff;
+  color: #3730a3;
+}
+
+.rcpt-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 1rem;
+  margin-bottom: 0.875rem;
+}
+
+.rcpt-title {
+  font-size: 1.1rem;
+  font-weight: 700;
+  margin: 0 0 0.35rem;
+  word-break: break-word;
+}
+
+.rcpt-url {
+  font-size: 0.85rem;
+  color: #475569;
+  word-break: break-all;
+  margin: 0 0 0.6rem;
+}
+
+.rcpt-meta {
+  font-size: 0.8rem;
+  color: #64748b;
+  margin: 0.25rem 0;
+}
+
+.rcpt-excerpt-box {
+  border-radius: 8px;
+  padding: 0.65rem 0.75rem;
+  margin-top: 0.5rem;
+  font-size: 0.92rem;
+  word-break: break-word;
+}
+
+.rcpt-excerpt-before {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+}
+
+.rcpt-excerpt-after {
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+}
+
+.rcpt-mark-del {
+  background: #fecaca;
+  color: #991b1b;
+  padding: 0 2px;
+  border-radius: 3px;
+}
+
+.rcpt-mark-ins {
+  background: #bbf7d0;
+  color: #166534;
+  padding: 0 2px;
+  border-radius: 3px;
+}
+
+.rcpt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.rcpt-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.55rem 0.85rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #0f172a;
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.rcpt-btn-primary {
+  background: #0f172a;
+  color: #ffffff;
+  border-color: #0f172a;
+  width: 100%;
+  padding: 0.75rem 1rem;
+  font-size: 0.95rem;
+}
+
+.rcpt-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.rcpt-footer {
+  margin-top: 1.5rem;
+  font-size: 0.8rem;
+  color: #64748b;
+}

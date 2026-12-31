@@ -14,6 +14,7 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+psycopg://receipts:receipts@localhost:5432/receipts"
     base_url: str = "http://localhost:8000"
+    web_base_url: str = "http://localhost:5173"
     cors_origins: str = "http://localhost:5173"
     own_domains: str = ""
     blocked_shortener_domains: str = DEFAULT_BLOCKED_SHORTENERS

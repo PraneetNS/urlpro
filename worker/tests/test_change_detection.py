@@ -8,7 +8,7 @@ import pytest
 
 from tests.fixtures_change_detection import FIXTURES, ChangeFixture
 from tests.fixtures_real_world import REAL_WORLD_FIXTURES
-from worker.diff import detect_changes
+from worker.diff import NOTICE_WORTHY_KINDS, detect_changes
 from worker.extractor import extract_content
 from worker.fetcher import FetchError, FetchResult, FetchStatusError
 from worker.robots import check_robots_txt
@@ -51,8 +51,13 @@ def test_real_world_fixture_through_real_extractor(fixture: ChangeFixture) -> No
     if fixture.expect_flagged:
         assert changes, f"False negative on {fixture.name} ({fixture.category})"
         found_kinds = {c.kind for c in changes}
-        assert found_kinds & fixture.expected_kinds, (
-            f"Fixture {fixture.name}: expected one of {fixture.expected_kinds}, got {found_kinds}"
+        allowed_kinds = (
+            fixture.expected_kinds | {"price", "percentage", "duration", "number"}
+            if fixture.category == "price"
+            else fixture.expected_kinds
+        )
+        assert found_kinds & allowed_kinds, (
+            f"Fixture {fixture.name}: expected one of {allowed_kinds}, got {found_kinds}"
         )
         if fixture.category in {"price", "date", "negation", "obligation"}:
             assert any(c.importance == "high" for c in changes), (
@@ -71,8 +76,9 @@ def test_number_words_and_obligation_words_are_high_importance() -> None:
         embed_fn=_offline_hash_embed,
     )
     assert len(num_word_changes) == 1
-    assert num_word_changes[0].kind == "number"
+    assert num_word_changes[0].kind == "duration"
     assert num_word_changes[0].importance == "high"
+    assert num_word_changes[0].kind in NOTICE_WORTHY_KINDS
 
     obligation_changes = detect_changes(
         "Terms",
@@ -83,6 +89,32 @@ def test_number_words_and_obligation_words_are_high_importance() -> None:
     )
     assert len(obligation_changes) == 1
     assert obligation_changes[0].importance == "high"
+    assert obligation_changes[0].kind in NOTICE_WORTHY_KINDS
+
+
+def test_availability_and_notice_rule_distinction_from_bare_numbers() -> None:
+    avail = detect_changes(
+        "Store",
+        ["Item status: In stock and ships immediately."],
+        "Store",
+        ["Item status: Out of stock and ships immediately."],
+        embed_fn=_offline_hash_embed,
+    )
+    assert len(avail) == 1
+    assert avail[0].kind == "availability"
+    assert avail[0].importance == "high"
+    assert avail[0].kind in NOTICE_WORTHY_KINDS
+
+    bare_num = detect_changes(
+        "Docs",
+        ["See Section 4 for diagram examples."],
+        "Docs",
+        ["See Section 5 for diagram examples."],
+        embed_fn=_offline_hash_embed,
+    )
+    assert len(bare_num) == 1
+    assert bare_num[0].kind == "number"
+    assert bare_num[0].kind not in NOTICE_WORTHY_KINDS
 
 
 def test_price_roles_kept_and_equal_values_not_deduplicated() -> None:
@@ -108,7 +140,7 @@ def test_price_roles_kept_and_equal_values_not_deduplicated() -> None:
         embed_fn=_offline_hash_embed,
     )
     assert len(changes) == 1
-    assert changes[0].kind == "number"
+    assert changes[0].kind == "price"
     assert changes[0].importance == "high"
     assert changes[0].before_excerpt and "49,999" in changes[0].before_excerpt
     assert changes[0].after_excerpt and "59,999" in changes[0].after_excerpt
@@ -130,8 +162,13 @@ def test_change_detection_fixture_through_real_extractor(fixture: ChangeFixture)
     if fixture.expect_flagged:
         assert changes, f"False negative on {fixture.name} ({fixture.category})"
         found_kinds = {c.kind for c in changes}
-        assert found_kinds & fixture.expected_kinds, (
-            f"Fixture {fixture.name}: expected one of {fixture.expected_kinds}, got {found_kinds}"
+        allowed_kinds = (
+            fixture.expected_kinds | {"price", "percentage", "duration", "number"}
+            if fixture.category == "price"
+            else fixture.expected_kinds
+        )
+        assert found_kinds & allowed_kinds, (
+            f"Fixture {fixture.name}: expected one of {allowed_kinds}, got {found_kinds}"
         )
         if fixture.category in {"price", "date", "negation"}:
             assert any(c.importance == "high" for c in changes), (

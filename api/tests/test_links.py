@@ -12,7 +12,7 @@ from sqlalchemy.pool import StaticPool
 from app.config import Settings
 from app.db import get_db
 from app.main import create_app
-from app.models import Job, Link
+from app.models import Change, Job, Link, Report, Snapshot
 from app.rate_limit import InMemoryRateLimiter, get_client_ip
 from app.security import CODE_ALPHABET, CODE_LENGTH, generate_code, hash_owner_token
 
@@ -28,8 +28,14 @@ def _make_test_client(
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    Link.__table__.create(bind=engine)
-    Job.__table__.create(bind=engine)
+    for tbl in (
+        Link.__table__,
+        Snapshot.__table__,
+        Change.__table__,
+        Report.__table__,
+        Job.__table__,
+    ):
+        tbl.create(bind=engine)
     session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
     cfg = settings or Settings(

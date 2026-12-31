@@ -506,7 +506,7 @@ def test_change_confirmation_requires_10_minutes_and_dismisses_transient_changes
             text("SELECT kind, confirmed FROM changes WHERE link_id = :id"), {"id": link_id}
         ).mappings().all()
     assert len(pending_changes) == 1
-    assert pending_changes[0]["kind"] == "number"
+    assert pending_changes[0]["kind"] == "price"
     assert pending_changes[0]["confirmed"] is False
 
     # Not claimable at +5 minutes.
@@ -796,7 +796,7 @@ def test_transient_a_b_a_discards_candidate_and_failed_confirm_retries_then_conf
         ).scalars().all()
 
     assert len(final_changes) == 1
-    assert final_changes[0]["kind"] == "number"
+    assert final_changes[0]["kind"] == "price"
     assert final_changes[0]["confirmed"] is True
     # Only accepted snapshots (A and confirmed B) remain; no leftover candidate snapshots.
     assert final_snaps == [False, False]

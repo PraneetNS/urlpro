@@ -1,4 +1,5 @@
 import { FormEvent, useState } from "react";
+import { PreviewPage } from "./PreviewPage";
 
 interface CreatedLink {
   code: string;
@@ -11,7 +12,20 @@ interface CreatedLink {
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "http://localhost:8000";
 
+function parsePreviewCode(pathname: string): string | null {
+  const match = /^\/([A-Za-z0-9_-]+)\+$/.exec(pathname);
+  return match ? match[1] : null;
+}
+
 export function App() {
+  const previewCode = parsePreviewCode(window.location.pathname);
+  if (previewCode) {
+    return <PreviewPage code={previewCode} />;
+  }
+  return <CreateLinkPage />;
+}
+
+function CreateLinkPage() {
   const [url, setUrl] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -62,23 +76,15 @@ export function App() {
   }
 
   return (
-    <main
-      style={{
-        fontFamily: "system-ui, -apple-system, sans-serif",
-        maxWidth: "36rem",
-        margin: "2.5rem auto",
-        padding: "0 1rem",
-        lineHeight: 1.5,
-      }}
-    >
+    <main className="rcpt-container">
       <header style={{ marginBottom: "1.5rem" }}>
         <h1 style={{ marginBottom: "0.25rem" }}>Receipts</h1>
-        <p style={{ marginTop: 0, color: "#444" }}>
+        <p style={{ marginTop: 0, color: "#475569" }}>
           A free short link that remembers what a page said when it was shared, and shows what changed since.
         </p>
       </header>
 
-      <form onSubmit={handleSubmit} style={{ display: "grid", gap: "0.75rem" }}>
+      <form onSubmit={handleSubmit} className="rcpt-card" style={{ display: "grid", gap: "0.75rem" }}>
         <label htmlFor="target-url" style={{ fontWeight: 600 }}>
           Destination URL
         </label>
@@ -95,25 +101,11 @@ export function App() {
             padding: "0.65rem 0.75rem",
             fontSize: "1rem",
             borderRadius: "6px",
-            border: "1px solid #bbb",
+            border: "1px solid #cbd5e1",
             width: "100%",
-            boxSizing: "border-box",
           }}
         />
-        <button
-          type="submit"
-          disabled={submitting}
-          style={{
-            padding: "0.7rem 1rem",
-            fontSize: "1rem",
-            fontWeight: 600,
-            borderRadius: "6px",
-            border: "none",
-            backgroundColor: "#111",
-            color: "#fff",
-            cursor: submitting ? "not-allowed" : "pointer",
-          }}
-        >
+        <button type="submit" disabled={submitting} className="rcpt-btn rcpt-btn-primary">
           {submitting ? "Creating…" : "Create short link"}
         </button>
       </form>
@@ -121,55 +113,41 @@ export function App() {
       {error && (
         <div
           role="alert"
-          style={{
-            marginTop: "1rem",
-            padding: "0.75rem 1rem",
-            borderRadius: "6px",
-            backgroundColor: "#fef2f2",
-            border: "1px solid #fecaca",
-            color: "#991b1b",
-          }}
+          className="rcpt-excerpt-box rcpt-excerpt-before"
+          style={{ color: "#991b1b" }}
         >
           {error}
         </div>
       )}
 
       {result && (
-        <section
-          aria-label="Created short link"
-          style={{
-            marginTop: "1.5rem",
-            padding: "1rem",
-            borderRadius: "8px",
-            border: "1px solid #ddd",
-            backgroundColor: "#fafafa",
-            display: "grid",
-            gap: "0.75rem",
-          }}
-        >
+        <section aria-label="Created short link" className="rcpt-card" style={{ display: "grid", gap: "0.75rem" }}>
           <div>
-            <div style={{ fontSize: "0.85rem", color: "#555" }}>Short link</div>
-            <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
+            <div className="rcpt-meta">Short link</div>
+            <div className="rcpt-actions" style={{ marginTop: "0.25rem", alignItems: "center" }}>
               <a href={result.short_url} rel="noreferrer" style={{ wordBreak: "break-all", fontWeight: 600 }}>
                 {result.short_url}
               </a>
-              <button type="button" onClick={() => copyText(result.short_url, "url")}>
+              <button type="button" className="rcpt-btn" onClick={() => copyText(result.short_url, "url")}>
                 {copiedField === "url" ? "Copied" : "Copy link"}
               </button>
+              <a href={`/${result.code}+`} className="rcpt-btn">
+                View receipt (/{result.code}+)
+              </a>
             </div>
           </div>
 
           <div>
-            <div style={{ fontSize: "0.85rem", color: "#555" }}>One-time owner token</div>
-            <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
-              <code style={{ wordBreak: "break-all", background: "#eee", padding: "0.2rem 0.4rem" }}>
+            <div className="rcpt-meta">One-time owner token</div>
+            <div className="rcpt-actions" style={{ marginTop: "0.25rem", alignItems: "center" }}>
+              <code style={{ wordBreak: "break-all", background: "#f1f5f9", padding: "0.2rem 0.4rem" }}>
                 {result.owner_token}
               </code>
-              <button type="button" onClick={() => copyText(result.owner_token, "token")}>
+              <button type="button" className="rcpt-btn" onClick={() => copyText(result.owner_token, "token")}>
                 {copiedField === "token" ? "Copied" : "Copy token"}
               </button>
             </div>
-            <p style={{ margin: "0.35rem 0 0", fontSize: "0.85rem", color: "#92400e" }}>
+            <p className="rcpt-meta" style={{ color: "#92400e", marginTop: "0.35rem" }}>
               Save this owner token now. It is shown only once and is required to delete this link.
             </p>
           </div>
@@ -194,7 +172,7 @@ export function App() {
         </section>
       )}
 
-      <footer style={{ marginTop: "2rem", color: "#666", fontSize: "0.85rem" }}>
+      <footer className="rcpt-footer">
         Snapshots record what our server saw at a given time.
       </footer>
     </main>
