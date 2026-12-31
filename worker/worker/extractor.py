@@ -43,18 +43,25 @@ def _normalize_line(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", strip_nul(text)).strip()
 
 
+MAX_TITLE_CHARS: int = 512
+
+
 class _TitleHTMLParser(HTMLParser):
     """Linear-time HTMLParser title extractor (no regex backtracking)."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._in_title = False
+        self._closed = False
         self._done = False
         self._parts: list[str] = []
+        self._char_count = 0
 
     @property
     def title(self) -> str | None:
-        joined = _normalize_line("".join(self._parts))
+        if not self._closed:
+            return None
+        joined = _normalize_line("".join(self._parts))[:MAX_TITLE_CHARS]
         return joined or None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -69,14 +76,18 @@ class _TitleHTMLParser(HTMLParser):
         lower = tag.lower()
         if lower == "title" and self._in_title:
             self._in_title = False
+            self._closed = True
             self._done = True
         elif lower == "head":
             self._in_title = False
             self._done = True
 
     def handle_data(self, data: str) -> None:
-        if self._in_title and not self._done:
-            self._parts.append(data)
+        if self._in_title and not self._done and self._char_count < MAX_TITLE_CHARS * 2:
+            remaining = MAX_TITLE_CHARS * 2 - self._char_count
+            piece = data[:remaining]
+            self._parts.append(piece)
+            self._char_count += len(piece)
 
 
 def extract_html_title(raw_html: str) -> str | None:
