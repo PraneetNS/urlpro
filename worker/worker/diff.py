@@ -1,0 +1,420 @@
+"""Six-step change detection engine for Receipts.
+
+1. Normalize and drop volatile noise (ads, view counters, relative timestamps).
+2. Short-circuit if normalized title + content hash match.
+3. Compare titles and align paragraphs as added, removed, or edited (difflib + rapidfuzz).
+4. Compare numbers, currency amounts (including ₹ and Indian digit grouping), and dates separately.
+5. Detect negations and use a small multilingual CPU embedding model ONLY to rank rewrites
+   (never to dismiss an edit).
+"""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import re
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from rapidfuzz import fuzz
+
+from worker.embeddings import cosine_similarity, embed_texts
+
+EmbedFn = Callable[[list[str]], list[list[float]]]
+
+MAX_EXCERPT_CHARS = 500
+PAIR_SIMILARITY_THRESHOLD = 45.0
+
+# Volatile noise patterns (entire line or inline trailing metadata).
+_NOISE_LINE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:last\s+)?(?:updated|modified|published|posted|edited)\s+"
+        r"(?:just\s+now|\d+\s+(?:sec(?:ond)?s?|min(?:ute)?s?|hr|hrs|hour|hours|"
+        r"day|days|week|weeks|month|months)\s+ago)\.?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\d[\d,.]*\s*[kKmM]?\s+(?:views?|reads?|visitors?|likes?|shares?|comments?|"
+        r"people\s+(?:reading|viewing)(?:\s+now)?|active\s+readers?)\.?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:advertisement|sponsored(?:\s+content|\s+post|\s+ad)?|promoted(?:\s+content)?|"
+        r"ad\s+choices|recommended\s+for\s+you)\.?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:trending\s+now|most\s+popular|related\s+articles?):?$",
+        re.IGNORECASE,
+    ),
+)
+
+_INLINE_NOISE_RE = re.compile(
+    r"(?:\s*[|\-—·•]\s*|\s+)"
+    r"(?:(?:last\s+)?(?:updated|modified|published|posted)\s+"
+    r"(?:just\s+now|\d+\s+(?:sec(?:ond)?s?|min(?:ute)?s?|hrs?|hours?|days?)\s+ago)"
+    r"|\d[\d,.]*\s*[kKmM]?\s+(?:views?|reads?|people\s+reading(?:\s+now)?|comments?|shares?))",
+    re.IGNORECASE,
+)
+
+# Currency and numbers (supports ₹, Rs., INR, $, €, £, ¥, Indian 1,25,000 grouping, lakh/crore).
+_CURRENCY_RE = re.compile(
+    r"(?P<sym>₹|Rs\.?|INR|\$|USD|€|EUR|£|GBP|¥|JPY)\s*"
+    r"(?P<num>\d{1,3}(?:,\d{2,3})*(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"(?:\s*(?P<scale>lakhs?|lacs?|crores?|cr|million|billion|k|m|b)\b)?"
+    r"|(?P<num2>\d{1,3}(?:,\d{2,3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*"
+    r"(?P<sym2>INR|USD|EUR|GBP|JPY)\b",
+    re.IGNORECASE,
+)
+_NUMBER_RE = re.compile(
+    r"\b\d{1,3}(?:,\d{2,3})+(?:\.\d+)?%?"
+    r"|\b\d+(?:\.\d+)?%"
+    r"|\b\d+(?:\.\d+)?\b"
+)
+
+# Dates: ISO, DD/MM/YYYY, Month DD, YYYY, DD Month YYYY, Q1 2026, FY 2026-27.
+_MONTHS = (
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+)
+_DATE_RE = re.compile(
+    rf"\b\d{{4}}-\d{{2}}-\d{{2}}\b"
+    rf"|\b\d{{1,2}}[/.]\d{{1,2}}[/.]\d{{2,4}}\b"
+    rf"|\b(?:{_MONTHS})\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s+\d{{4}})?\b"
+    rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:{_MONTHS})(?:,?\s+\d{{4}})?\b"
+    rf"|\b(?:{_MONTHS})\s+\d{{4}}\b"
+    rf"|\bQ[1-4]\s+\d{{4}}\b"
+    rf"|\bFY\s*\d{{4}}(?:-\d{{2,4}})?\b",
+    re.IGNORECASE,
+)
+
+# Negation markers (English + common multilingual forms).
+_NEGATION_RE = re.compile(
+    r"\b(?:"
+    r"not|no|never|none|neither|nor|cannot|can't|won't|don't|doesn't|didn't|"
+    r"isn't|aren't|wasn't|weren't|shouldn't|wouldn't|couldn't|hasn't|haven't|hadn't|"
+    r"without|except|unless|no\s+longer|prohibited|forbidden|excluded|discontinued|"
+    r"non-refundable|nonrefundable|unrefundable|ineligible|invalid|void|"
+    r"nicht|kein|keine|pas|jamais|nunca|ningún|ninguno"
+    r")\b|नहीं",
+    re.IGNORECASE,
+)
+
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+@dataclass(frozen=True)
+class DetectedChange:
+    kind: str  # title | added | removed | edited | number | date | negation
+    before_excerpt: str | None
+    after_excerpt: str | None
+    importance: str  # low | medium | high
+
+
+def _clean_text(text: str) -> str:
+    return _WHITESPACE_RE.sub(" ", text).strip()
+
+
+def _truncate_excerpt(text: str | None) -> str | None:
+    if text is None:
+        return None
+    cleaned = _clean_text(text)
+    if len(cleaned) <= MAX_EXCERPT_CHARS:
+        return cleaned
+    return cleaned[: MAX_EXCERPT_CHARS - 1].rstrip() + "…"
+
+
+def is_noise_paragraph(paragraph: str) -> bool:
+    cleaned = _clean_text(paragraph)
+    if not cleaned:
+        return True
+    return any(pattern.match(cleaned) for pattern in _NOISE_LINE_PATTERNS)
+
+
+def strip_inline_noise(paragraph: str) -> str:
+    cleaned = _INLINE_NOISE_RE.sub("", paragraph)
+    return _clean_text(cleaned)
+
+
+def normalize_paragraphs_for_diff(paragraphs: list[str]) -> list[str]:
+    result: list[str] = []
+    for p in paragraphs:
+        if is_noise_paragraph(p):
+            continue
+        cleaned = strip_inline_noise(p)
+        if cleaned and not is_noise_paragraph(cleaned):
+            result.append(cleaned)
+    return result
+
+
+def compute_normalized_hash(title: str | None, paragraphs: list[str]) -> str:
+    norm_title = _clean_text(title or "")
+    norm_paragraphs = normalize_paragraphs_for_diff(paragraphs)
+    payload = "\n".join([norm_title, *norm_paragraphs]).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _normalize_currency_symbol(sym: str) -> str:
+    s = sym.strip().lower().rstrip(".")
+    if s in {"₹", "rs", "inr"}:
+        return "INR"
+    if s in {"$", "usd"}:
+        return "USD"
+    if s in {"€", "eur"}:
+        return "EUR"
+    if s in {"£", "gbp"}:
+        return "GBP"
+    if s in {"¥", "jpy"}:
+        return "JPY"
+    return s.upper()
+
+
+def _normalize_number_str(num_str: str) -> str:
+    cleaned = num_str.replace(",", "").strip()
+    if "." in cleaned:
+        cleaned = cleaned.rstrip("0").rstrip(".")
+    return cleaned or "0"
+
+
+def extract_currency_amounts(text: str) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for match in _CURRENCY_RE.finditer(text):
+        sym = match.group("sym") or match.group("sym2") or ""
+        num = match.group("num") or match.group("num2") or ""
+        scale = (match.group("scale") or "").strip().lower()
+        norm = f"{_normalize_currency_symbol(sym)}:{_normalize_number_str(num)}"
+        if scale:
+            norm = f"{norm}:{scale}"
+        counts[norm] += 1
+    return counts
+
+
+def extract_numbers(text: str) -> Counter[str]:
+    # Remove dates first so day/year numbers don't double-count as plain numbers.
+    without_dates = _DATE_RE.sub(" ", text)
+    counts: Counter[str] = Counter()
+    for match in _NUMBER_RE.finditer(without_dates):
+        raw = match.group(0)
+        suffix = "%" if raw.endswith("%") else ""
+        counts[_normalize_number_str(raw.rstrip("%")) + suffix] += 1
+    return counts
+
+
+def extract_dates(text: str) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for match in _DATE_RE.finditer(text):
+        counts[_clean_text(match.group(0)).lower()] += 1
+    return counts
+
+
+def extract_negations(text: str) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for match in _NEGATION_RE.finditer(text):
+        counts[_clean_text(match.group(0)).lower()] += 1
+    return counts
+
+
+def _classify_edit(
+    before: str,
+    after: str,
+    *,
+    embed_fn: EmbedFn,
+) -> DetectedChange:
+    dates_changed = extract_dates(before) != extract_dates(after)
+    currency_changed = extract_currency_amounts(before) != extract_currency_amounts(after)
+    numbers_changed = extract_numbers(before) != extract_numbers(after)
+    negation_changed = extract_negations(before) != extract_negations(after)
+
+    if currency_changed or numbers_changed:
+        kind = "number"
+        importance = "high"
+    elif dates_changed:
+        kind = "date"
+        importance = "high"
+    elif negation_changed:
+        kind = "negation"
+        importance = "high"
+    else:
+        kind = "edited"
+        # Use multilingual CPU embeddings ONLY to rank rewrite importance — never to dismiss.
+        try:
+            vectors = embed_fn([before, after])
+            sim = cosine_similarity(vectors[0], vectors[1])
+        except Exception:
+            sim = fuzz.ratio(before, after) / 100.0
+
+        if sim < 0.75:
+            importance = "high"
+        elif sim < 0.90:
+            importance = "medium"
+        else:
+            importance = "low"
+
+    return DetectedChange(
+        kind=kind,
+        before_excerpt=_truncate_excerpt(before),
+        after_excerpt=_truncate_excerpt(after),
+        importance=importance,
+    )
+
+
+def _importance_for_added_or_removed(text: str) -> str:
+    if (
+        extract_currency_amounts(text)
+        or extract_dates(text)
+        or extract_negations(text)
+        or len(text) >= 40
+    ):
+        return "high"
+    return "medium"
+
+
+def _pair_replace_block(
+    old_block: list[str],
+    new_block: list[str],
+) -> tuple[list[tuple[str, str]], list[str], list[str]]:
+    """Greedily pair similar paragraphs inside a replace block using rapidfuzz."""
+    candidates: list[tuple[float, int, int]] = []
+    for i, old_p in enumerate(old_block):
+        for j, new_p in enumerate(new_block):
+            score = max(
+                fuzz.ratio(old_p, new_p),
+                fuzz.token_set_ratio(old_p, new_p) * 0.9,
+            )
+            if score >= PAIR_SIMILARITY_THRESHOLD:
+                candidates.append((score, i, j))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    matched_old: set[int] = set()
+    matched_new: set[int] = set()
+    pairs: list[tuple[str, str]] = []
+
+    for _score, i, j in candidates:
+        if i in matched_old or j in matched_new:
+            continue
+        matched_old.add(i)
+        matched_new.add(j)
+        pairs.append((old_block[i], new_block[j]))
+
+    unmatched_old = [old_block[i] for i in range(len(old_block)) if i not in matched_old]
+    unmatched_new = [new_block[j] for j in range(len(new_block)) if j not in matched_new]
+    return pairs, unmatched_old, unmatched_new
+
+
+def detect_changes(
+    old_title: str | None,
+    old_paragraphs: list[str],
+    new_title: str | None,
+    new_paragraphs: list[str],
+    *,
+    embed_fn: EmbedFn = embed_texts,
+) -> list[DetectedChange]:
+    """Compare two snapshots and return ordered meaningful changes."""
+    norm_old_title = _clean_text(old_title or "")
+    norm_new_title = _clean_text(new_title or "")
+    norm_old = normalize_paragraphs_for_diff(old_paragraphs)
+    norm_new = normalize_paragraphs_for_diff(new_paragraphs)
+
+    # Step 2: fast content-hash short-circuit.
+    if (
+        norm_old_title == norm_new_title
+        and compute_normalized_hash(norm_old_title, norm_old)
+        == compute_normalized_hash(norm_new_title, norm_new)
+    ):
+        return []
+
+    changes: list[DetectedChange] = []
+
+    # Step 3a: compare titles.
+    if norm_old_title != norm_new_title:
+        title_critical = (
+            extract_currency_amounts(norm_old_title) != extract_currency_amounts(norm_new_title)
+            or extract_numbers(norm_old_title) != extract_numbers(norm_new_title)
+            or extract_dates(norm_old_title) != extract_dates(norm_new_title)
+            or extract_negations(norm_old_title) != extract_negations(norm_new_title)
+        )
+        changes.append(
+            DetectedChange(
+                kind="title",
+                before_excerpt=_truncate_excerpt(norm_old_title or None),
+                after_excerpt=_truncate_excerpt(norm_new_title or None),
+                importance="high" if title_critical else "medium",
+            )
+        )
+
+    # Step 3b: align paragraphs with difflib + rapidfuzz.
+    matcher = difflib.SequenceMatcher(None, norm_old, norm_new, autojunk=False)
+    removed_pool: list[str] = []
+    added_pool: list[str] = []
+    edited_pairs: list[tuple[str, str]] = []
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "delete":
+            removed_pool.extend(norm_old[i1:i2])
+        elif tag == "insert":
+            added_pool.extend(norm_new[j1:j2])
+        elif tag == "replace":
+            pairs, rem, add = _pair_replace_block(norm_old[i1:i2], norm_new[j1:j2])
+            edited_pairs.extend(pairs)
+            removed_pool.extend(rem)
+            added_pool.extend(add)
+
+    # Ignore pure paragraph reorderings (exact matches across removed/added pools).
+    added_counter = Counter(added_pool)
+    final_removed: list[str] = []
+    for p in removed_pool:
+        if added_counter[p] > 0:
+            added_counter[p] -= 1
+        else:
+            final_removed.append(p)
+    final_added: list[str] = []
+    removed_counter = Counter(removed_pool)
+    for p in added_pool:
+        if removed_counter[p] > 0:
+            removed_counter[p] -= 1
+        else:
+            final_added.append(p)
+
+    # Pair any moved-and-edited paragraphs across remaining pools.
+    if final_removed and final_added:
+        cross_pairs, final_removed, final_added = _pair_replace_block(final_removed, final_added)
+        edited_pairs.extend(cross_pairs)
+
+    # Steps 4 & 5: classify edits, removals, and additions.
+    for before, after in edited_pairs:
+        if before != after:
+            changes.append(_classify_edit(before, after, embed_fn=embed_fn))
+
+    for removed in final_removed:
+        changes.append(
+            DetectedChange(
+                kind="removed",
+                before_excerpt=_truncate_excerpt(removed),
+                after_excerpt=None,
+                importance=_importance_for_added_or_removed(removed),
+            )
+        )
+
+    for added in final_added:
+        changes.append(
+            DetectedChange(
+                kind="added",
+                before_excerpt=None,
+                after_excerpt=_truncate_excerpt(added),
+                importance=_importance_for_added_or_removed(added),
+            )
+        )
+
+    return changes
+
+
+def change_fingerprint(change: DetectedChange) -> tuple[str, str, str]:
+    """Stable identity for matching a pending change against a confirmation fetch."""
+    return (
+        change.kind,
+        _clean_text(change.before_excerpt or "").lower(),
+        _clean_text(change.after_excerpt or "").lower(),
+    )

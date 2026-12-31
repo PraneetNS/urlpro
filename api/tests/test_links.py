@@ -115,6 +115,22 @@ def test_unknown_and_blocked_links() -> None:
 
     assert client.get("/blk1234", follow_redirects=False).status_code == 410
 
+    # Dead links still redirect (302) for now.
+    with session_factory() as db:
+        db.add(
+            Link(
+                code="ded1234",
+                target_url="https://example.com/maybe-dead",
+                status="dead",
+                owner_token_hash=hash_owner_token("secret"),
+            )
+        )
+        db.commit()
+
+    dead_resp = client.get("/ded1234", follow_redirects=False)
+    assert dead_resp.status_code == 302
+    assert dead_resp.headers["location"] == "https://example.com/maybe-dead"
+
 
 @pytest.mark.parametrize(
     "bad_url",

@@ -431,3 +431,227 @@ def test_worker_that_lost_claim_cannot_write_snapshot_or_complete_job(pg_engine:
     assert job_row["status"] == "running"
     assert job_row["attempts"] == 2
     assert job_row["locked_at"] == worker_b_job.locked_at
+
+
+def _offline_embed(texts: list[str]) -> list[list[float]]:
+    return [[float(len(t)), 1.0] for t in texts]
+
+
+def test_change_confirmation_requires_10_minutes_and_dismisses_transient_changes(
+    pg_engine: Engine,
+) -> None:
+    t0 = datetime(2026, 2, 1, 10, 0, tzinfo=UTC)
+    link_id, _ = _insert_link_and_job(pg_engine, code="conf001", run_at=t0)
+    with pg_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE links SET created_at = :t0 WHERE id = :id"),
+            {"t0": t0, "id": link_id},
+        )
+
+    v1_html = (
+        "<html><head><title>Plan</title></head>"
+        "<body><article><p>Pro plan costs ₹1,000 per month.</p></article></body></html>"
+    )
+    v2_html = (
+        "<html><head><title>Plan</title></head>"
+        "<body><article><p>Pro plan costs ₹1,500 per month.</p></article></body></html>"
+    )
+
+    def _make_fetch(html_body: str):
+        def _fetch(url: str) -> FetchResult:
+            return FetchResult(
+                final_url=url,
+                http_status=200,
+                content_type="text/html",
+                text=html_body,
+                byte_length=len(html_body),
+            )
+
+        return _fetch
+
+    # 1) Initial snapshot at t0 -> schedules 1-hour recheck.
+    init_job = claim_next_job(pg_engine, now=t0)
+    assert init_job is not None
+    assert (
+        process_job(
+            pg_engine,
+            init_job,
+            fetch_fn=_make_fetch(v1_html),
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            now=t0,
+        )
+        == "completed"
+    )
+
+    # 2) Recheck at t0 + 1h sees v2 -> inserts unconfirmed change & schedules confirm at +10m.
+    t1 = t0 + timedelta(hours=1)
+    recheck_job = claim_next_job(pg_engine, now=t1)
+    assert recheck_job is not None
+    assert recheck_job.type == "recheck"
+    assert (
+        process_job(
+            pg_engine,
+            recheck_job,
+            fetch_fn=_make_fetch(v2_html),
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            now=t1,
+        )
+        == "change_pending_confirmation"
+    )
+
+    with pg_engine.connect() as conn:
+        pending_changes = conn.execute(
+            text("SELECT kind, confirmed FROM changes WHERE link_id = :id"), {"id": link_id}
+        ).mappings().all()
+    assert len(pending_changes) == 1
+    assert pending_changes[0]["kind"] == "number"
+    assert pending_changes[0]["confirmed"] is False
+
+    # Not claimable at +5 minutes.
+    assert claim_next_job(pg_engine, now=t1 + timedelta(minutes=5)) is None
+
+    # 3) At +10 minutes, v2 still present -> change is confirmed!
+    t2 = t1 + timedelta(minutes=10)
+    confirm_job = claim_next_job(pg_engine, now=t2)
+    assert confirm_job is not None
+    assert confirm_job.type == "confirm_change"
+    assert (
+        process_job(
+            pg_engine,
+            confirm_job,
+            fetch_fn=_make_fetch(v2_html),
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            now=t2,
+        )
+        == "confirmed"
+    )
+
+    with pg_engine.connect() as conn:
+        confirmed_changes = conn.execute(
+            text("SELECT kind, confirmed FROM changes WHERE link_id = :id"), {"id": link_id}
+        ).mappings().all()
+    assert len(confirmed_changes) == 1
+    assert confirmed_changes[0]["confirmed"] is True
+
+    # 4) Transient rotating change at t0 + 6h reverts 10 minutes later -> dismissed!
+    t3 = t0 + timedelta(hours=6)
+    recheck2 = claim_next_job(pg_engine, now=t3)
+    assert recheck2 is not None
+    transient_html = (
+        "<html><head><title>Plan</title></head>"
+        "<body><article><p>Pro plan costs ₹9,999 per month.</p></article></body></html>"
+    )
+    assert (
+        process_job(
+            pg_engine,
+            recheck2,
+            fetch_fn=_make_fetch(transient_html),
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            now=t3,
+        )
+        == "change_pending_confirmation"
+    )
+
+    t4 = t3 + timedelta(minutes=10)
+    confirm2 = claim_next_job(pg_engine, now=t4)
+    assert confirm2 is not None
+    assert (
+        process_job(
+            pg_engine,
+            confirm2,
+            fetch_fn=_make_fetch(v2_html),
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            now=t4,
+        )
+        == "dismissed_transient"
+    )
+
+    with pg_engine.connect() as conn:
+        all_changes = conn.execute(
+            text("SELECT confirmed FROM changes WHERE link_id = :id"), {"id": link_id}
+        ).scalars().all()
+    # Only the earlier confirmed change remains.
+    assert all_changes == [True]
+
+
+def test_dead_link_marked_after_three_failures_spread_over_24_hours(pg_engine: Engine) -> None:
+    t0 = datetime(2026, 2, 1, 0, 0, tzinfo=UTC)
+    link_id, _ = _insert_link_and_job(pg_engine, code="dead001", run_at=t0)
+    with pg_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE links SET created_at = :t0 WHERE id = :id"),
+            {"t0": t0, "id": link_id},
+        )
+
+    ok_html = (
+        "<html><head><title>Doc</title></head>"
+        "<body><article><p>Stable article text.</p></article></body></html>"
+    )
+    init_job = claim_next_job(pg_engine, now=t0)
+    assert init_job is not None
+    assert (
+        process_job(
+            pg_engine,
+            init_job,
+            fetch_fn=lambda u: FetchResult(u, 200, "text/html", ok_html, len(ok_html)),
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            now=t0,
+        )
+        == "completed"
+    )
+
+    def _fail(_u: str) -> FetchResult:
+        raise FetchBlockedError("unreachable")
+
+    # Failure 1 at t0 + 1h
+    t1 = t0 + timedelta(hours=1)
+    j1 = claim_next_job(pg_engine, now=t1)
+    assert j1 is not None
+    assert (
+        process_job(pg_engine, j1, fetch_fn=_fail, robots_fn=lambda _u: "allow", now=t1)
+        == "scheduled_retry"
+    )
+
+    # Failure 2 at t0 + 6h
+    t2 = t0 + timedelta(hours=6)
+    j2 = claim_next_job(pg_engine, now=t2)
+    assert j2 is not None
+    assert (
+        process_job(pg_engine, j2, fetch_fn=_fail, robots_fn=lambda _u: "allow", now=t2)
+        == "scheduled_retry"
+    )
+
+    # Failure 3 at t0 + 24h (only 23h since first failure at t0+1h -> NOT dead yet!)
+    t3 = t0 + timedelta(hours=24)
+    j3 = claim_next_job(pg_engine, now=t3)
+    assert j3 is not None
+    assert (
+        process_job(pg_engine, j3, fetch_fn=_fail, robots_fn=lambda _u: "allow", now=t3)
+        == "scheduled_retry"
+    )
+
+    # Failure 4 at t0 + 48h (>= 24h since first failure -> marked dead!)
+    t4 = t0 + timedelta(hours=48)
+    j4 = claim_next_job(pg_engine, now=t4)
+    assert j4 is not None
+    assert (
+        process_job(pg_engine, j4, fetch_fn=_fail, robots_fn=lambda _u: "allow", now=t4)
+        == "marked_dead"
+    )
+
+    with pg_engine.connect() as conn:
+        status = conn.execute(
+            text("SELECT status FROM links WHERE id = :id"), {"id": link_id}
+        ).scalar_one()
+        change_count = conn.execute(
+            text("SELECT count(*) FROM changes WHERE link_id = :id"), {"id": link_id}
+        ).scalar_one()
+
+    assert status == "dead"
+    assert change_count == 0

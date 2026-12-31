@@ -1,4 +1,4 @@
-"""PostgreSQL job queue claiming (FOR UPDATE SKIP LOCKED), retries, and snapshot persistence."""
+"""PostgreSQL job queue claiming (FOR UPDATE SKIP LOCKED), retries, snapshots, and change checks."""
 
 from __future__ import annotations
 
@@ -9,8 +9,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 
+from worker.diff import DetectedChange, EmbedFn, change_fingerprint, detect_changes
+from worker.embeddings import embed_texts
 from worker.extractor import (
     ExtractedPage,
     extract_content_in_subprocess,
@@ -23,6 +25,8 @@ from worker.fetcher import (
     detect_sensitive_url_reason,
     fetch_url,
 )
+from worker.robots import RobotsDecision, check_robots_txt
+from worker.schedule import CONFIRMATION_DELAY, compute_next_check_at, should_mark_dead
 
 logger = logging.getLogger("receipts.worker.queue")
 
@@ -44,6 +48,9 @@ class ClaimedJob:
     target_url: str
     link_status: str
     snapshot_skip_reason: str | None
+    link_created_at: datetime | None = None
+    consecutive_failures: int = 0
+    first_failure_at: datetime | None = None
 
 
 def claim_next_job(
@@ -58,8 +65,6 @@ def claim_next_job(
     stale_before = current_time - timedelta(seconds=stale_lock_seconds)
 
     with engine.begin() as conn:
-        # Mark stale running jobs that already exhausted max_attempts as failed
-        # so they never remain stuck in 'running' forever.
         conn.execute(
             text(
                 """
@@ -130,7 +135,8 @@ def claim_next_job(
         link_row = conn.execute(
             text(
                 """
-                SELECT target_url, status, snapshot_skip_reason
+                SELECT target_url, status, snapshot_skip_reason, created_at,
+                       consecutive_failures, first_failure_at
                 FROM links
                 WHERE id = :link_id
                 """
@@ -151,32 +157,39 @@ def claim_next_job(
                 if link_row["snapshot_skip_reason"] is not None
                 else None
             ),
+            link_created_at=link_row["created_at"],
+            consecutive_failures=int(link_row["consecutive_failures"] or 0),
+            first_failure_at=link_row["first_failure_at"],
         )
+
+
+def _complete_claimed_job_in_tx(conn: Connection, job: ClaimedJob) -> bool:
+    res = conn.execute(
+        text(
+            """
+            UPDATE jobs
+            SET status = 'completed',
+                locked_at = NULL,
+                last_error = NULL
+            WHERE id = :job_id
+              AND status = 'running'
+              AND locked_at = :locked_at
+              AND attempts = :attempts
+            """
+        ),
+        {
+            "job_id": job.id,
+            "locked_at": job.locked_at,
+            "attempts": job.attempts,
+        },
+    )
+    return res.rowcount == 1
 
 
 def complete_job(engine: Engine, job: ClaimedJob) -> bool:
     """Mark job completed only if this worker still holds its claim."""
     with engine.begin() as conn:
-        res = conn.execute(
-            text(
-                """
-                UPDATE jobs
-                SET status = 'completed',
-                    locked_at = NULL,
-                    last_error = NULL
-                WHERE id = :job_id
-                  AND status = 'running'
-                  AND locked_at = :locked_at
-                  AND attempts = :attempts
-                """
-            ),
-            {
-                "job_id": job.id,
-                "locked_at": job.locked_at,
-                "attempts": job.attempts,
-            },
-        )
-        return res.rowcount == 1
+        return _complete_claimed_job_in_tx(conn, job)
 
 
 def fail_job(
@@ -244,36 +257,90 @@ def fail_job(
         return "pending" if res.rowcount == 1 else "lost_claim"
 
 
+def _schedule_job_in_tx(
+    conn: Connection,
+    *,
+    link_id: int,
+    job_type: str,
+    run_at: datetime,
+    update_next_check: bool = True,
+) -> None:
+    if update_next_check:
+        conn.execute(
+            text("UPDATE links SET next_check_at = :run_at WHERE id = :link_id"),
+            {"run_at": run_at, "link_id": link_id},
+        )
+    conn.execute(
+        text(
+            """
+            INSERT INTO jobs (type, link_id, status, run_at, attempts)
+            VALUES (:job_type, :link_id, 'pending', :run_at, 0)
+            """
+        ),
+        {"job_type": job_type, "link_id": link_id, "run_at": run_at},
+    )
+
+
+def _insert_snapshot_in_tx(
+    conn: Connection,
+    *,
+    link_id: int,
+    fetched_at: datetime,
+    http_status: int,
+    final_url: str,
+    title: str | None,
+    paragraphs: list[str],
+    content_hash: str,
+) -> int:
+    snap_id = conn.execute(
+        text(
+            """
+            INSERT INTO snapshots (
+                link_id,
+                fetched_at,
+                http_status,
+                final_url,
+                title,
+                paragraphs,
+                content_hash
+            )
+            VALUES (
+                :link_id,
+                :fetched_at,
+                :http_status,
+                :final_url,
+                :title,
+                CAST(:paragraphs AS jsonb),
+                :content_hash
+            )
+            RETURNING id
+            """
+        ),
+        {
+            "link_id": link_id,
+            "fetched_at": fetched_at,
+            "http_status": http_status,
+            "final_url": final_url,
+            "title": title,
+            "paragraphs": json.dumps(paragraphs),
+            "content_hash": content_hash,
+        },
+    ).scalar_one()
+    return int(snap_id)
+
+
 def _skip_link_and_complete(engine: Engine, job: ClaimedJob, reason: str) -> str:
     clean_reason = strip_nul(reason)[:2000]
     with engine.begin() as conn:
-        res = conn.execute(
-            text(
-                """
-                UPDATE jobs
-                SET status = 'completed',
-                    locked_at = NULL,
-                    last_error = NULL
-                WHERE id = :job_id
-                  AND status = 'running'
-                  AND locked_at = :locked_at
-                  AND attempts = :attempts
-                """
-            ),
-            {
-                "job_id": job.id,
-                "locked_at": job.locked_at,
-                "attempts": job.attempts,
-            },
-        )
-        if res.rowcount != 1:
+        if not _complete_claimed_job_in_tx(conn, job):
             return "lost_claim"
 
         conn.execute(
             text(
                 """
                 UPDATE links
-                SET snapshot_skip_reason = :reason
+                SET snapshot_skip_reason = :reason,
+                    next_check_at = NULL
                 WHERE id = :link_id
                 """
             ),
@@ -282,99 +349,508 @@ def _skip_link_and_complete(engine: Engine, job: ClaimedJob, reason: str) -> str
     return "skipped"
 
 
+def _record_scheduled_failure(
+    engine: Engine,
+    job: ClaimedJob,
+    *,
+    now: datetime,
+    error: str,
+) -> str:
+    """Record a scheduled check failure without creating any change; mark dead after 3 over 24h."""
+    created_at = job.link_created_at or now
+    new_failures = job.consecutive_failures + 1
+    first_failure = job.first_failure_at or now
+    mark_dead = should_mark_dead(new_failures, first_failure, now)
+
+    with engine.begin() as conn:
+        if not _complete_claimed_job_in_tx(conn, job):
+            return "lost_claim"
+
+        if mark_dead:
+            conn.execute(
+                text(
+                    """
+                    UPDATE links
+                    SET status = 'dead',
+                        consecutive_failures = :failures,
+                        first_failure_at = :first_failure,
+                        next_check_at = NULL
+                    WHERE id = :link_id
+                    """
+                ),
+                {
+                    "failures": new_failures,
+                    "first_failure": first_failure,
+                    "link_id": job.link_id,
+                },
+            )
+            logger.info(
+                "Marked link %s dead after %s failures: %s",
+                job.link_id,
+                new_failures,
+                error,
+            )
+            return "marked_dead"
+
+        next_run = compute_next_check_at(created_at, now)
+        conn.execute(
+            text(
+                """
+                UPDATE links
+                SET consecutive_failures = :failures,
+                    first_failure_at = :first_failure
+                WHERE id = :link_id
+                """
+            ),
+            {
+                "failures": new_failures,
+                "first_failure": first_failure,
+                "link_id": job.link_id,
+            },
+        )
+        _schedule_job_in_tx(conn, link_id=job.link_id, job_type="recheck", run_at=next_run)
+    return "scheduled_retry"
+
+
+def _fetch_and_extract(
+    target_url: str,
+    *,
+    fetch_fn: Callable[[str], FetchResult],
+    extract_fn: Callable[[str, str], ExtractedPage],
+) -> tuple[FetchResult, ExtractedPage, list[str]]:
+    fetch_result = fetch_fn(target_url)
+    if fetch_result.http_status != 200:
+        raise FetchStatusError(fetch_result.http_status)
+    final_sensitive = detect_sensitive_url_reason(fetch_result.final_url)
+    if final_sensitive is not None:
+        raise FetchSensitiveURLError(final_sensitive)
+
+    extracted = extract_fn(fetch_result.text, fetch_result.content_type)
+    clean_paragraphs = [strip_nul(p) for p in extracted.paragraphs if strip_nul(p).strip()]
+    return fetch_result, extracted, clean_paragraphs
+
+
+def _process_recheck_job(
+    engine: Engine,
+    job: ClaimedJob,
+    *,
+    fetch_fn: Callable[[str], FetchResult],
+    extract_fn: Callable[[str, str], ExtractedPage],
+    robots_fn: Callable[[str], RobotsDecision],
+    embed_fn: EmbedFn,
+    now: datetime,
+) -> str:
+    created_at = job.link_created_at or now
+    robots_decision = robots_fn(job.target_url)
+    if robots_decision == "disallow":
+        with engine.begin() as conn:
+            if not _complete_claimed_job_in_tx(conn, job):
+                return "lost_claim"
+            conn.execute(
+                text("UPDATE links SET next_check_at = NULL WHERE id = :link_id"),
+                {"link_id": job.link_id},
+            )
+        return "robots_disallowed"
+    if robots_decision == "skip_round":
+        next_run = compute_next_check_at(created_at, now)
+        with engine.begin() as conn:
+            if not _complete_claimed_job_in_tx(conn, job):
+                return "lost_claim"
+            _schedule_job_in_tx(conn, link_id=job.link_id, job_type="recheck", run_at=next_run)
+        return "robots_skipped_round"
+
+    try:
+        fetch_result, extracted, clean_paragraphs = _fetch_and_extract(
+            job.target_url, fetch_fn=fetch_fn, extract_fn=extract_fn
+        )
+    except FetchSensitiveURLError as exc:
+        return _skip_link_and_complete(engine, job, str(exc))
+    except Exception as exc:
+        return _record_scheduled_failure(engine, job, now=now, error=str(exc))
+
+    if not clean_paragraphs:
+        return _record_scheduled_failure(engine, job, now=now, error=EMPTY_PAGE_SKIP_REASON)
+
+    clean_final_url = strip_nul(fetch_result.final_url)
+    clean_title = strip_nul(extracted.title) if extracted.title is not None else None
+
+    with engine.begin() as conn:
+        baseline = conn.execute(
+            text(
+                """
+                SELECT id, title, paragraphs, content_hash
+                FROM snapshots
+                WHERE link_id = :link_id
+                ORDER BY fetched_at DESC, id DESC
+                LIMIT 1
+                """
+            ),
+            {"link_id": job.link_id},
+        ).mappings().first()
+
+        if not _complete_claimed_job_in_tx(conn, job):
+            return "lost_claim"
+
+        conn.execute(
+            text(
+                """
+                UPDATE links
+                SET consecutive_failures = 0,
+                    first_failure_at = NULL
+                WHERE id = :link_id
+                """
+            ),
+            {"link_id": job.link_id},
+        )
+
+        if baseline is None:
+            _insert_snapshot_in_tx(
+                conn,
+                link_id=job.link_id,
+                fetched_at=now,
+                http_status=fetch_result.http_status,
+                final_url=clean_final_url,
+                title=clean_title,
+                paragraphs=clean_paragraphs,
+                content_hash=extracted.content_hash,
+            )
+            _schedule_job_in_tx(
+                conn,
+                link_id=job.link_id,
+                job_type="recheck",
+                run_at=compute_next_check_at(created_at, now),
+            )
+            return "completed"
+
+        changes = detect_changes(
+            baseline["title"],
+            list(baseline["paragraphs"] or []),
+            clean_title,
+            clean_paragraphs,
+            embed_fn=embed_fn,
+        )
+
+        if not changes:
+            _schedule_job_in_tx(
+                conn,
+                link_id=job.link_id,
+                job_type="recheck",
+                run_at=compute_next_check_at(created_at, now),
+            )
+            return "unchanged"
+
+        new_snap_id = _insert_snapshot_in_tx(
+            conn,
+            link_id=job.link_id,
+            fetched_at=now,
+            http_status=fetch_result.http_status,
+            final_url=clean_final_url,
+            title=clean_title,
+            paragraphs=clean_paragraphs,
+            content_hash=extracted.content_hash,
+        )
+
+        for change in changes:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO changes (
+                        link_id,
+                        from_snapshot,
+                        to_snapshot,
+                        kind,
+                        before_excerpt,
+                        after_excerpt,
+                        importance,
+                        confirmed
+                    )
+                    VALUES (
+                        :link_id,
+                        :from_snapshot,
+                        :to_snapshot,
+                        :kind,
+                        :before_excerpt,
+                        :after_excerpt,
+                        :importance,
+                        FALSE
+                    )
+                    """
+                ),
+                {
+                    "link_id": job.link_id,
+                    "from_snapshot": baseline["id"],
+                    "to_snapshot": new_snap_id,
+                    "kind": change.kind,
+                    "before_excerpt": change.before_excerpt,
+                    "after_excerpt": change.after_excerpt,
+                    "importance": change.importance,
+                },
+            )
+
+        _schedule_job_in_tx(
+            conn,
+            link_id=job.link_id,
+            job_type="confirm_change",
+            run_at=now + CONFIRMATION_DELAY,
+        )
+    return "change_pending_confirmation"
+
+
+def _process_confirm_change_job(
+    engine: Engine,
+    job: ClaimedJob,
+    *,
+    fetch_fn: Callable[[str], FetchResult],
+    extract_fn: Callable[[str, str], ExtractedPage],
+    robots_fn: Callable[[str], RobotsDecision],
+    embed_fn: EmbedFn,
+    now: datetime,
+) -> str:
+    created_at = job.link_created_at or now
+
+    with engine.connect() as conn:
+        pending_rows = conn.execute(
+            text(
+                """
+                SELECT c.id, c.from_snapshot, c.to_snapshot, c.kind,
+                       c.before_excerpt, c.after_excerpt, c.importance,
+                       s_to.fetched_at AS candidate_fetched_at,
+                       s_from.title AS base_title,
+                       s_from.paragraphs AS base_paragraphs
+                FROM changes c
+                JOIN snapshots s_to ON s_to.id = c.to_snapshot
+                JOIN snapshots s_from ON s_from.id = c.from_snapshot
+                WHERE c.link_id = :link_id AND c.confirmed = FALSE
+                ORDER BY c.id ASC
+                """
+            ),
+            {"link_id": job.link_id},
+        ).mappings().all()
+
+    if not pending_rows:
+        with engine.begin() as conn:
+            if not _complete_claimed_job_in_tx(conn, job):
+                return "lost_claim"
+            _schedule_job_in_tx(
+                conn,
+                link_id=job.link_id,
+                job_type="recheck",
+                run_at=compute_next_check_at(created_at, now),
+            )
+        return "nothing_to_confirm"
+
+    earliest_confirm_at = pending_rows[0]["candidate_fetched_at"] + CONFIRMATION_DELAY
+    if now < earliest_confirm_at:
+        with engine.begin() as conn:
+            if not _complete_claimed_job_in_tx(conn, job):
+                return "lost_claim"
+            _schedule_job_in_tx(
+                conn,
+                link_id=job.link_id,
+                job_type="confirm_change",
+                run_at=earliest_confirm_at,
+            )
+        return "rescheduled_for_confirmation_window"
+
+    robots_decision = robots_fn(job.target_url)
+    if robots_decision == "disallow":
+        with engine.begin() as conn:
+            if not _complete_claimed_job_in_tx(conn, job):
+                return "lost_claim"
+            conn.execute(
+                text("UPDATE links SET next_check_at = NULL WHERE id = :link_id"),
+                {"link_id": job.link_id},
+            )
+        return "robots_disallowed"
+    if robots_decision == "skip_round":
+        with engine.begin() as conn:
+            if not _complete_claimed_job_in_tx(conn, job):
+                return "lost_claim"
+            _schedule_job_in_tx(
+                conn,
+                link_id=job.link_id,
+                job_type="confirm_change",
+                run_at=now + CONFIRMATION_DELAY,
+            )
+        return "robots_skipped_round"
+
+    try:
+        fetch_result, extracted, clean_paragraphs = _fetch_and_extract(
+            job.target_url, fetch_fn=fetch_fn, extract_fn=extract_fn
+        )
+    except FetchSensitiveURLError as exc:
+        return _skip_link_and_complete(engine, job, str(exc))
+    except Exception as exc:
+        return _record_scheduled_failure(engine, job, now=now, error=str(exc))
+
+    if not clean_paragraphs:
+        return _record_scheduled_failure(engine, job, now=now, error=EMPTY_PAGE_SKIP_REASON)
+
+    clean_final_url = strip_nul(fetch_result.final_url)
+    clean_title = strip_nul(extracted.title) if extracted.title is not None else None
+
+    base_title = pending_rows[0]["base_title"]
+    base_paragraphs = list(pending_rows[0]["base_paragraphs"] or [])
+    re_detected = detect_changes(
+        base_title,
+        base_paragraphs,
+        clean_title,
+        clean_paragraphs,
+        embed_fn=embed_fn,
+    )
+    re_fingerprints = {change_fingerprint(c) for c in re_detected}
+
+    confirmed_ids: list[int] = []
+    transient_ids: list[int] = []
+    for row in pending_rows:
+        candidate_change = DetectedChange(
+            kind=str(row["kind"]),
+            before_excerpt=row["before_excerpt"],
+            after_excerpt=row["after_excerpt"],
+            importance=str(row["importance"]),
+        )
+        if change_fingerprint(candidate_change) in re_fingerprints:
+            confirmed_ids.append(int(row["id"]))
+        else:
+            transient_ids.append(int(row["id"]))
+
+    with engine.begin() as conn:
+        if not _complete_claimed_job_in_tx(conn, job):
+            return "lost_claim"
+
+        conn.execute(
+            text(
+                """
+                UPDATE links
+                SET consecutive_failures = 0,
+                    first_failure_at = NULL
+                WHERE id = :link_id
+                """
+            ),
+            {"link_id": job.link_id},
+        )
+
+        if confirmed_ids:
+            confirmed_snap_id = _insert_snapshot_in_tx(
+                conn,
+                link_id=job.link_id,
+                fetched_at=now,
+                http_status=fetch_result.http_status,
+                final_url=clean_final_url,
+                title=clean_title,
+                paragraphs=clean_paragraphs,
+                content_hash=extracted.content_hash,
+            )
+            for cid in confirmed_ids:
+                conn.execute(
+                    text(
+                        """
+                        UPDATE changes
+                        SET confirmed = TRUE,
+                            to_snapshot = :snap_id
+                        WHERE id = :cid
+                        """
+                    ),
+                    {"snap_id": confirmed_snap_id, "cid": cid},
+                )
+
+        for tid in transient_ids:
+            conn.execute(text("DELETE FROM changes WHERE id = :tid"), {"tid": tid})
+
+        _schedule_job_in_tx(
+            conn,
+            link_id=job.link_id,
+            job_type="recheck",
+            run_at=compute_next_check_at(created_at, now),
+        )
+
+    return "confirmed" if confirmed_ids else "dismissed_transient"
+
+
 def process_job(
     engine: Engine,
     job: ClaimedJob,
     *,
     fetch_fn: Callable[[str], FetchResult] = fetch_url,
     extract_fn: Callable[[str, str], ExtractedPage] = extract_content_in_subprocess,
+    robots_fn: Callable[[str], RobotsDecision] | None = None,
+    embed_fn: EmbedFn = embed_texts,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     base_backoff_seconds: int = DEFAULT_BASE_BACKOFF_SECONDS,
     now: datetime | None = None,
 ) -> str:
-    """Execute one claimed job and persist snapshot or schedule backoff retry.
-
-    All fetch, extraction, and persistence steps are wrapped in error handling so no
-    single job can crash the worker loop.
-    """
+    """Execute one claimed job and persist snapshot, change check, or backoff retry."""
     current_time = now or datetime.now(UTC)
+    effective_robots_fn = robots_fn or (lambda url: check_robots_txt(url, fetch_fn=fetch_fn))
 
     try:
         if job.snapshot_skip_reason is not None or job.link_status != "active":
             return "skipped" if complete_job(engine, job) else "lost_claim"
 
-        fetch_result = fetch_fn(job.target_url)
-        if fetch_result.http_status != 200:
-            raise FetchStatusError(fetch_result.http_status)
-        final_sensitive = detect_sensitive_url_reason(fetch_result.final_url)
-        if final_sensitive is not None:
-            raise FetchSensitiveURLError(final_sensitive)
+        if job.type == "recheck":
+            return _process_recheck_job(
+                engine,
+                job,
+                fetch_fn=fetch_fn,
+                extract_fn=extract_fn,
+                robots_fn=effective_robots_fn,
+                embed_fn=embed_fn,
+                now=current_time,
+            )
 
-        extracted = extract_fn(fetch_result.text, fetch_result.content_type)
-        clean_paragraphs = [strip_nul(p) for p in extracted.paragraphs if strip_nul(p).strip()]
+        if job.type == "confirm_change":
+            return _process_confirm_change_job(
+                engine,
+                job,
+                fetch_fn=fetch_fn,
+                extract_fn=extract_fn,
+                robots_fn=effective_robots_fn,
+                embed_fn=embed_fn,
+                now=current_time,
+            )
+
+        # Default: initial_snapshot
+        fetch_result, extracted, clean_paragraphs = _fetch_and_extract(
+            job.target_url, fetch_fn=fetch_fn, extract_fn=extract_fn
+        )
         if not clean_paragraphs:
             return _skip_link_and_complete(engine, job, EMPTY_PAGE_SKIP_REASON)
 
         clean_final_url = strip_nul(fetch_result.final_url)
         clean_title = strip_nul(extracted.title) if extracted.title is not None else None
+        created_at = job.link_created_at or current_time
 
         with engine.begin() as conn:
-            # Verify claim ownership BEFORE writing the snapshot.
-            claim_res = conn.execute(
-                text(
-                    """
-                    UPDATE jobs
-                    SET status = 'completed',
-                        locked_at = NULL,
-                        last_error = NULL
-                    WHERE id = :job_id
-                      AND status = 'running'
-                      AND locked_at = :locked_at
-                      AND attempts = :attempts
-                    """
-                ),
-                {
-                    "job_id": job.id,
-                    "locked_at": job.locked_at,
-                    "attempts": job.attempts,
-                },
-            )
-            if claim_res.rowcount != 1:
+            if not _complete_claimed_job_in_tx(conn, job):
                 logger.warning("Worker lost claim for job %s; discarding snapshot.", job.id)
                 return "lost_claim"
 
+            _insert_snapshot_in_tx(
+                conn,
+                link_id=job.link_id,
+                fetched_at=current_time,
+                http_status=fetch_result.http_status,
+                final_url=clean_final_url,
+                title=clean_title,
+                paragraphs=clean_paragraphs,
+                content_hash=extracted.content_hash,
+            )
             conn.execute(
                 text(
                     """
-                    INSERT INTO snapshots (
-                        link_id,
-                        fetched_at,
-                        http_status,
-                        final_url,
-                        title,
-                        paragraphs,
-                        content_hash
-                    )
-                    VALUES (
-                        :link_id,
-                        :fetched_at,
-                        :http_status,
-                        :final_url,
-                        :title,
-                        CAST(:paragraphs AS jsonb),
-                        :content_hash
-                    )
+                    UPDATE links
+                    SET consecutive_failures = 0,
+                        first_failure_at = NULL
+                    WHERE id = :link_id
                     """
                 ),
-                {
-                    "link_id": job.link_id,
-                    "fetched_at": current_time,
-                    "http_status": fetch_result.http_status,
-                    "final_url": clean_final_url,
-                    "title": clean_title,
-                    "paragraphs": json.dumps(clean_paragraphs),
-                    "content_hash": extracted.content_hash,
-                },
+                {"link_id": job.link_id},
+            )
+            _schedule_job_in_tx(
+                conn,
+                link_id=job.link_id,
+                job_type="recheck",
+                run_at=compute_next_check_at(created_at, current_time),
             )
         return "completed"
     except FetchSensitiveURLError as exc:

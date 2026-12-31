@@ -58,3 +58,24 @@ def test_process_job_catches_persistence_errors_without_crashing() -> None:
         assert outcome == "error"
     finally:
         engine.dispose()
+
+
+def test_worker_loop_survives_database_outage(monkeypatch) -> None:
+    calls = 0
+
+    def _flaky_check(_engine) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("transient database outage")
+        return True
+
+    monkeypatch.setattr("worker.main.check_database", _flaky_check)
+    monkeypatch.setattr("worker.main.claim_next_job", lambda *_a, **_kw: None)
+
+    settings = WorkerSettings(
+        database_url="sqlite+pysqlite:///:memory:",
+        worker_poll_interval_seconds=0.001,
+    )
+    run_worker(settings, max_iterations=2)
+    assert calls == 2

@@ -13,6 +13,8 @@ EXPECTED_TABLES: dict[str, set[str]] = {
         "next_check_at",
         "owner_token_hash",
         "snapshot_skip_reason",
+        "consecutive_failures",
+        "first_failure_at",
     },
     "snapshots": {
         "id",
@@ -77,6 +79,6 @@ def test_alembic_has_single_head_revision() -> None:
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
     assert len(heads) == 1
-    assert heads[0] == "0003_snapshot_skip_job_status"
+    assert heads[0] == "0004_dead_link_failure_tracking"
     for rev in script.walk_revisions():
         assert len(rev.revision) <= 32, f"Revision ID exceeds VARCHAR(32): {rev.revision}"

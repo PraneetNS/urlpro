@@ -48,6 +48,10 @@ class Link(Base):
     next_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     owner_token_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     snapshot_skip_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    first_failure_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class Snapshot(Base):

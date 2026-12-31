@@ -22,10 +22,16 @@ def check_database(engine: Engine) -> bool:
     return True
 
 
-def run_worker(settings: WorkerSettings | None = None, *, once: bool = False) -> None:
+def run_worker(
+    settings: WorkerSettings | None = None,
+    *,
+    once: bool = False,
+    max_iterations: int | None = None,
+) -> None:
     cfg = settings or get_worker_settings()
     engine = create_engine(cfg.database_url, pool_pre_ping=True)
     running = True
+    iterations = 0
 
     def _stop(_signum: int, _frame: FrameType | None) -> None:
         nonlocal running
@@ -38,10 +44,11 @@ def run_worker(settings: WorkerSettings | None = None, *, once: bool = False) ->
 
     try:
         while running:
-            check_database(engine)
-            if once:
-                break
+            iterations += 1
             try:
+                check_database(engine)
+                if once:
+                    break
                 job = claim_next_job(
                     engine,
                     stale_lock_seconds=cfg.worker_stale_lock_seconds,
@@ -57,9 +64,13 @@ def run_worker(settings: WorkerSettings | None = None, *, once: bool = False) ->
                     logger.info(
                         "Processed job %s for link %s -> %s", job.id, job.link_id, outcome
                     )
+                    if max_iterations is not None and iterations >= max_iterations:
+                        break
                     continue
             except Exception:
-                logger.exception("Unexpected error in worker loop; continuing.")
+                logger.exception("Unexpected error in worker loop (DB or job); will retry.")
+            if max_iterations is not None and iterations >= max_iterations:
+                break
             time.sleep(cfg.worker_poll_interval_seconds)
     finally:
         engine.dispose()
