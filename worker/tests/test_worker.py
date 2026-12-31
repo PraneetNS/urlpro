@@ -1,7 +1,11 @@
+from datetime import UTC, datetime
+
 from sqlalchemy import create_engine
 
 from worker.config import WorkerSettings
+from worker.fetcher import FetchResult
 from worker.main import check_database, run_worker
+from worker.queue import ClaimedJob, process_job
 
 
 def test_worker_settings_defaults() -> None:
@@ -24,3 +28,33 @@ def test_run_worker_once_exits_cleanly() -> None:
         worker_poll_interval_seconds=0.01,
     )
     run_worker(settings, once=True)
+
+
+def test_process_job_catches_persistence_errors_without_crashing() -> None:
+    # SQLite in-memory has no snapshots/jobs tables, so persistence raises OperationalError.
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    try:
+        job = ClaimedJob(
+            id=1,
+            type="initial_snapshot",
+            link_id=1,
+            attempts=1,
+            locked_at=datetime.now(UTC),
+            target_url="https://example.com/page",
+            link_status="active",
+            snapshot_skip_reason=None,
+        )
+
+        def _ok_fetch(url: str) -> FetchResult:
+            return FetchResult(
+                final_url=url,
+                http_status=200,
+                content_type="text/plain",
+                text="Some valid paragraph.",
+                byte_length=21,
+            )
+
+        outcome = process_job(engine, job, fetch_fn=_ok_fetch)
+        assert outcome == "error"
+    finally:
+        engine.dispose()

@@ -452,7 +452,7 @@ def test_idna_encodes_hostname_for_dns_host_and_sni() -> None:
     assert seen_requests[0].extensions["sni_hostname"] == "xn--bcher-kva.example"
 
 
-def test_invalid_url_unicode_and_charset_errors_raise_fetch_error() -> None:
+def test_invalid_url_and_unicode_errors_raise_fetch_error() -> None:
     # Overlong IDNA label (> 63 chars) raises UnicodeError -> FetchError.
     with pytest.raises(FetchError):
         fetch_url(
@@ -480,35 +480,115 @@ def test_invalid_url_unicode_and_charset_errors_raise_fetch_error() -> None:
             transport=httpx.MockTransport(_invalid_url_handler),
         )
 
-    # Unknown charset -> FetchError.
-    async def _bad_charset_handler(_request: httpx.Request) -> httpx.Response:
+
+def test_detects_charset_from_header_then_html_meta_and_falls_back_to_utf8_replace() -> None:
+    # 1) Header charset takes precedence.
+    async def _header_latin1(_request: httpx.Request) -> httpx.Response:
+        return _raw_response(
+            200,
+            headers={"Content-Type": "text/html; charset=iso-8859-1"},
+            body=b"<html><body><p>caf\xe9</p></body></html>",
+        )
+
+    res1 = fetch_url(
+        "https://charset.example/header",
+        resolver=_const_resolver("93.184.216.34"),
+        transport=httpx.MockTransport(_header_latin1),
+    )
+    assert "café" in res1.text
+
+    # 2) HTML <meta charset="..."> used when header omits charset.
+    async def _meta_latin1(_request: httpx.Request) -> httpx.Response:
+        return _raw_response(
+            200,
+            headers={"Content-Type": "text/html"},
+            body=(
+                b'<html><head><meta charset="iso-8859-1"></head>'
+                b"<body><p>caf\xe9</p></body></html>"
+            ),
+        )
+
+    res2 = fetch_url(
+        "https://charset.example/meta",
+        resolver=_const_resolver("93.184.216.34"),
+        transport=httpx.MockTransport(_meta_latin1),
+    )
+    assert "café" in res2.text
+
+    # 3) HTML <meta http-equiv="Content-Type" content="...; charset=..."> also detected.
+    async def _meta_http_equiv(_request: httpx.Request) -> httpx.Response:
+        return _raw_response(
+            200,
+            headers={"Content-Type": "text/html"},
+            body=(
+                b'<html><head><meta http-equiv="Content-Type" '
+                b'content="text/html; charset=iso-8859-1"></head>'
+                b"<body><p>na\xefve</p></body></html>"
+            ),
+        )
+
+    res3 = fetch_url(
+        "https://charset.example/meta-equiv",
+        resolver=_const_resolver("93.184.216.34"),
+        transport=httpx.MockTransport(_meta_http_equiv),
+    )
+    assert "naïve" in res3.text
+
+    # 4) Unknown charset falls back to UTF-8 with errors="replace".
+    async def _unknown_charset(_request: httpx.Request) -> httpx.Response:
         return _raw_response(
             200,
             headers={"Content-Type": "text/plain; charset=no-such-charset-xyz"},
-            body=b"hello",
+            body=b"ok-\xff-end",
         )
 
-    with pytest.raises(FetchError, match="Failed to decode"):
-        fetch_url(
-            "https://example.com/charset",
-            resolver=_const_resolver("93.184.216.34"),
-            transport=httpx.MockTransport(_bad_charset_handler),
-        )
+    res4 = fetch_url(
+        "https://charset.example/unknown",
+        resolver=_const_resolver("93.184.216.34"),
+        transport=httpx.MockTransport(_unknown_charset),
+    )
+    assert res4.text == "ok-\ufffd-end"
 
-    # Invalid UTF-8 bytes -> FetchError.
-    async def _bad_utf8_handler(_request: httpx.Request) -> httpx.Response:
+
+def test_refuses_endless_empty_gzip_members_over_2mb_wire_cap() -> None:
+    # 110,000 empty gzip members = ~2.2 MiB compressed on the wire, 0 bytes decompressed.
+    empty_member = gzip.compress(b"")
+    wire_bomb = empty_member * ((MAX_BODY_BYTES // len(empty_member)) + 100)
+    assert len(wire_bomb) > MAX_BODY_BYTES
+
+    async def _handler(_request: httpx.Request) -> httpx.Response:
         return _raw_response(
             200,
-            headers={"Content-Type": "text/plain; charset=utf-8"},
-            body=b"\xff\xfe\xfd",
+            headers={"Content-Type": "text/plain", "Content-Encoding": "gzip"},
+            body=wire_bomb,
         )
 
-    with pytest.raises(FetchError, match="Failed to decode"):
+    with pytest.raises(FetchTooLargeError):
         fetch_url(
-            "https://example.com/utf8",
+            "https://empty-gzip.example/bomb",
             resolver=_const_resolver("93.184.216.34"),
-            transport=httpx.MockTransport(_bad_utf8_handler),
+            transport=httpx.MockTransport(_handler),
         )
+
+
+def test_per_attempt_connect_timeout_allows_fallback_within_total_deadline() -> None:
+    observed_connect_timeouts: list[float] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        timeout_ext = request.extensions.get("timeout", {})
+        if isinstance(timeout_ext, dict) and "connect" in timeout_ext:
+            observed_connect_timeouts.append(float(timeout_ext["connect"]))
+        if request.url.host == "93.184.216.34":
+            raise httpx.ConnectTimeout("first IP blackholed")
+        return _raw_response(200, headers={"Content-Type": "text/plain"}, body=b"second-ip-ok")
+
+    res = fetch_url(
+        "https://fallback-timeout.example/page",
+        resolver=_const_resolver("93.184.216.34", "93.184.216.35"),
+        transport=httpx.MockTransport(_handler),
+    )
+    assert res.text == "second-ip-ok"
+    assert observed_connect_timeouts == [3.0, 3.0]
 
 
 def test_tries_validated_addresses_ipv4_first_and_falls_back() -> None:

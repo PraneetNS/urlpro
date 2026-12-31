@@ -41,20 +41,25 @@ def run_worker(settings: WorkerSettings | None = None, *, once: bool = False) ->
             check_database(engine)
             if once:
                 break
-            job = claim_next_job(
-                engine,
-                stale_lock_seconds=cfg.worker_stale_lock_seconds,
-                max_attempts=cfg.worker_max_attempts,
-            )
-            if job is not None:
-                outcome = process_job(
+            try:
+                job = claim_next_job(
                     engine,
-                    job,
+                    stale_lock_seconds=cfg.worker_stale_lock_seconds,
                     max_attempts=cfg.worker_max_attempts,
-                    base_backoff_seconds=cfg.worker_base_backoff_seconds,
                 )
-                logger.info("Processed job %s for link %s -> %s", job.id, job.link_id, outcome)
-                continue
+                if job is not None:
+                    outcome = process_job(
+                        engine,
+                        job,
+                        max_attempts=cfg.worker_max_attempts,
+                        base_backoff_seconds=cfg.worker_base_backoff_seconds,
+                    )
+                    logger.info(
+                        "Processed job %s for link %s -> %s", job.id, job.link_id, outcome
+                    )
+                    continue
+            except Exception:
+                logger.exception("Unexpected error in worker loop; continuing.")
             time.sleep(cfg.worker_poll_interval_seconds)
     finally:
         engine.dispose()

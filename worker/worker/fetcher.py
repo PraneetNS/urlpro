@@ -7,12 +7,14 @@ Address blocking is hardcoded and cannot be disabled by any setting or environme
 from __future__ import annotations
 
 import asyncio
+import codecs
 import ipaddress
 import socket
 import threading
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -21,7 +23,8 @@ ALLOWED_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 ALLOWED_PORTS: frozenset[int] = frozenset({80, 443})
 MAX_REDIRECTS: int = 5
 TOTAL_DEADLINE_SECONDS: float = 10.0
-MAX_BODY_BYTES: int = 2 * 1024 * 1024  # 2 MiB decompressed cap
+CONNECT_TIMEOUT_SECONDS: float = 3.0
+MAX_BODY_BYTES: int = 2 * 1024 * 1024  # 2 MiB cap (both compressed wire and decompressed)
 ALLOWED_CONTENT_TYPES: frozenset[str] = frozenset(
     {"text/html", "application/xhtml+xml", "text/plain"}
 )
@@ -340,7 +343,7 @@ async def _resolve_and_validate_host(
     return ipv4_addrs + ipv6_addrs
 
 
-def _parse_content_type(header_value: str | None) -> tuple[str, str]:
+def _parse_content_type(header_value: str | None) -> tuple[str, str | None]:
     if not header_value:
         raise FetchContentTypeError("Missing Content-Type header.")
 
@@ -349,7 +352,7 @@ def _parse_content_type(header_value: str | None) -> tuple[str, str]:
     if media_type not in ALLOWED_CONTENT_TYPES:
         raise FetchContentTypeError(f"Disallowed Content-Type: {media_type!r}")
 
-    charset = "utf-8"
+    charset: str | None = None
     for param in parts[1:]:
         key, sep, value = param.partition("=")
         if sep and key.strip().lower() == "charset":
@@ -360,20 +363,53 @@ def _parse_content_type(header_value: str | None) -> tuple[str, str]:
     return media_type, charset
 
 
+class _MetaCharsetParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.charset: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.charset is not None or tag.lower() != "meta":
+            return
+        attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
+        if attr_map.get("charset"):
+            self.charset = attr_map["charset"]
+            return
+        if attr_map.get("http-equiv", "").lower() == "content-type" and attr_map.get("content"):
+            for part in attr_map["content"].split(";")[1:]:
+                key, sep, value = part.partition("=")
+                if sep and key.strip().lower() == "charset":
+                    candidate = value.strip().strip('"').strip("'")
+                    if candidate:
+                        self.charset = candidate
+                    return
+
+
+def _detect_html_meta_charset(body_bytes: bytes) -> str | None:
+    parser = _MetaCharsetParser()
+    try:
+        parser.feed(body_bytes[:4096].decode("latin-1"))
+        parser.close()
+    except Exception:
+        return None
+    return parser.charset
+
+
 async def _read_body_with_limits(
     response: httpx.Response,
     *,
     max_body_bytes: int,
 ) -> bytes:
+    content_length = response.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > max_body_bytes:
+                raise FetchTooLargeError("Response Content-Length exceeds 2 MiB limit.")
+        except ValueError:
+            pass
+
     encoding = (response.headers.get("content-encoding") or "identity").strip().lower()
     if encoding in {"", "identity"}:
-        content_length = response.headers.get("content-length")
-        if content_length is not None:
-            try:
-                if int(content_length) > max_body_bytes:
-                    raise FetchTooLargeError("Response Content-Length exceeds 2 MiB limit.")
-            except ValueError:
-                pass
         decompressor = None
     elif encoding == "gzip":
         decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
@@ -383,6 +419,7 @@ async def _read_body_with_limits(
         raise FetchError(f"Unsupported Content-Encoding: {encoding!r}")
 
     chunks: list[bytes] = []
+    total_raw_bytes = 0
     total_bytes = 0
     saw_compressed_bytes = False
     member_active = False
@@ -421,10 +458,11 @@ async def _read_body_with_limits(
             if not raw_chunk:
                 continue
 
+            total_raw_bytes += len(raw_chunk)
+            if total_raw_bytes > max_body_bytes:
+                raise FetchTooLargeError("Compressed response exceeded 2 MiB wire limit.")
+
             if decompressor is None:
-                remaining = max_body_bytes - total_bytes
-                if len(raw_chunk) > remaining:
-                    raise FetchTooLargeError("Response exceeded 2 MiB body limit.")
                 chunks.append(raw_chunk)
                 total_bytes += len(raw_chunk)
             else:
@@ -454,11 +492,20 @@ async def _read_body_with_limits(
     return b"".join(chunks)
 
 
-def _decode_body(body_bytes: bytes, charset: str) -> str:
+def _decode_body(body_bytes: bytes, media_type: str, header_charset: str | None) -> str:
+    chosen = header_charset
+    if chosen is None and media_type in {"text/html", "application/xhtml+xml"}:
+        chosen = _detect_html_meta_charset(body_bytes)
+    if not chosen:
+        chosen = "utf-8"
+
     try:
-        return body_bytes.decode(charset)
-    except (LookupError, UnicodeError) as exc:
-        raise FetchError(f"Failed to decode response body with charset {charset!r}: {exc}") from exc
+        codecs.lookup(chosen)
+        effective_charset = chosen
+    except LookupError:
+        effective_charset = "utf-8"
+
+    return body_bytes.decode(effective_charset, errors="replace")
 
 
 async def fetch_url_async(
@@ -468,6 +515,7 @@ async def fetch_url_async(
     transport: httpx.AsyncBaseTransport | None = None,
     transport_factory: TransportFactory | None = None,
     total_deadline_seconds: float = TOTAL_DEADLINE_SECONDS,
+    connect_timeout_seconds: float = CONNECT_TIMEOUT_SECONDS,
     max_body_bytes: int = MAX_BODY_BYTES,
     max_redirects: int = MAX_REDIRECTS,
 ) -> FetchResult:
@@ -514,12 +562,18 @@ async def fetch_url_async(
                         transport=hop_transport,
                     ) as client:
                         try:
+                            per_attempt_connect = min(
+                                connect_timeout_seconds, total_deadline_seconds
+                            )
                             async with client.stream(
                                 "GET",
                                 pinned_url,
                                 headers=headers,
                                 extensions=extensions,
-                                timeout=httpx.Timeout(total_deadline_seconds),
+                                timeout=httpx.Timeout(
+                                    total_deadline_seconds,
+                                    connect=per_attempt_connect,
+                                ),
                             ) as response:
                                 if response.status_code in REDIRECT_STATUS_CODES:
                                     if hop >= max_redirects:
@@ -541,14 +595,16 @@ async def fetch_url_async(
                                 if final_sensitive is not None:
                                     raise FetchSensitiveURLError(final_sensitive)
 
-                                media_type, charset = _parse_content_type(
+                                media_type, header_charset = _parse_content_type(
                                     response.headers.get("content-type")
                                 )
                                 body_bytes = await _read_body_with_limits(
                                     response,
                                     max_body_bytes=max_body_bytes,
                                 )
-                                decoded_text = _decode_body(body_bytes, charset)
+                                decoded_text = _decode_body(
+                                    body_bytes, media_type, header_charset
+                                )
 
                                 return FetchResult(
                                     final_url=current_url,
@@ -589,6 +645,7 @@ def fetch_url(
     transport: httpx.AsyncBaseTransport | None = None,
     transport_factory: TransportFactory | None = None,
     total_deadline_seconds: float = TOTAL_DEADLINE_SECONDS,
+    connect_timeout_seconds: float = CONNECT_TIMEOUT_SECONDS,
     max_body_bytes: int = MAX_BODY_BYTES,
     max_redirects: int = MAX_REDIRECTS,
 ) -> FetchResult:
@@ -600,6 +657,7 @@ def fetch_url(
             transport=transport,
             transport_factory=transport_factory,
             total_deadline_seconds=total_deadline_seconds,
+            connect_timeout_seconds=connect_timeout_seconds,
             max_body_bytes=max_body_bytes,
             max_redirects=max_redirects,
         )

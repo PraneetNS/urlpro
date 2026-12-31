@@ -293,3 +293,141 @@ def test_sensitive_redirect_records_skip_reason_and_stores_no_snapshot(pg_engine
     assert snap_count == 0
     assert "access_token" in skip_reason
     assert job_status == "completed"
+
+
+def test_js_only_page_with_no_paragraphs_is_not_stored_and_records_reason(
+    pg_engine: Engine,
+) -> None:
+    now = datetime.now(UTC)
+    link_id, job_id = _insert_link_and_job(pg_engine, code="spa0001", run_at=now)
+
+    def _js_only_fetch(url: str) -> FetchResult:
+        return FetchResult(
+            final_url=url,
+            http_status=200,
+            content_type="text/html",
+            text=(
+                "<!doctype html><html><head><title>React SPA</title></head>"
+                '<body><div id="root"></div><script src="/app.js"></script></body></html>'
+            ),
+            byte_length=120,
+        )
+
+    job = claim_next_job(pg_engine, now=now)
+    assert job is not None
+    outcome = process_job(pg_engine, job, fetch_fn=_js_only_fetch, now=now)
+    assert outcome == "skipped"
+
+    with pg_engine.connect() as conn:
+        snap_count = conn.execute(
+            text("SELECT count(*) FROM snapshots WHERE link_id = :id"), {"id": link_id}
+        ).scalar_one()
+        skip_reason = conn.execute(
+            text("SELECT snapshot_skip_reason FROM links WHERE id = :id"), {"id": link_id}
+        ).scalar_one()
+        job_status = conn.execute(
+            text("SELECT status FROM jobs WHERE id = :id"), {"id": job_id}
+        ).scalar_one()
+
+    assert snap_count == 0
+    assert "No readable paragraphs" in skip_reason
+    assert job_status == "completed"
+
+
+def test_nul_characters_are_stripped_before_postgres_persistence(pg_engine: Engine) -> None:
+    now = datetime.now(UTC)
+    link_id, job_id = _insert_link_and_job(pg_engine, code="nul0001", run_at=now)
+
+    def _nul_fetch(url: str) -> FetchResult:
+        return FetchResult(
+            final_url=f"{url}?x=\x00y",
+            http_status=200,
+            content_type="text/plain",
+            text="First\x00Paragraph\n\nSecond\x00Paragraph",
+            byte_length=40,
+        )
+
+    job = claim_next_job(pg_engine, now=now)
+    assert job is not None
+    outcome = process_job(pg_engine, job, fetch_fn=_nul_fetch, now=now)
+    assert outcome == "completed"
+
+    with pg_engine.connect() as conn:
+        snap = conn.execute(
+            text("SELECT final_url, paragraphs FROM snapshots WHERE link_id = :id"),
+            {"id": link_id},
+        ).mappings().one()
+        job_status = conn.execute(
+            text("SELECT status FROM jobs WHERE id = :id"), {"id": job_id}
+        ).scalar_one()
+
+    assert job_status == "completed"
+    assert "\x00" not in snap["final_url"]
+    assert snap["paragraphs"] == ["FirstParagraph", "SecondParagraph"]
+
+
+def test_stale_job_already_at_max_attempts_is_marked_failed(pg_engine: Engine) -> None:
+    now = datetime.now(UTC)
+    _link_id, job_id = _insert_link_and_job(
+        pg_engine,
+        code="maxst01",
+        job_status="running",
+        attempts=5,
+        locked_at=now - timedelta(minutes=10),
+    )
+
+    claimed = claim_next_job(pg_engine, stale_lock_seconds=300, max_attempts=5, now=now)
+    assert claimed is None
+
+    with pg_engine.connect() as conn:
+        row = conn.execute(
+            text("SELECT status, locked_at, last_error FROM jobs WHERE id = :id"),
+            {"id": job_id},
+        ).mappings().one()
+
+    assert row["status"] == "failed"
+    assert row["locked_at"] is None
+    assert row["last_error"] is not None
+
+
+def test_worker_that_lost_claim_cannot_write_snapshot_or_complete_job(pg_engine: Engine) -> None:
+    t0 = datetime.now(UTC)
+    link_id, job_id = _insert_link_and_job(pg_engine, code="lost001", run_at=t0)
+
+    # Worker A claims the job at t0.
+    worker_a_job = claim_next_job(pg_engine, stale_lock_seconds=300, max_attempts=5, now=t0)
+    assert worker_a_job is not None
+
+    # Lock expires and Worker B reclaims the same job at t0 + 10 minutes.
+    t1 = t0 + timedelta(minutes=10)
+    worker_b_job = claim_next_job(pg_engine, stale_lock_seconds=300, max_attempts=5, now=t1)
+    assert worker_b_job is not None
+    assert worker_b_job.id == job_id
+    assert worker_b_job.attempts == 2
+
+    # Worker A wakes up and tries to finish and persist its snapshot.
+    def _ok_fetch(url: str) -> FetchResult:
+        return FetchResult(
+            final_url=url,
+            http_status=200,
+            content_type="text/plain",
+            text="Stale worker snapshot content.",
+            byte_length=30,
+        )
+
+    outcome_a = process_job(pg_engine, worker_a_job, fetch_fn=_ok_fetch, now=t1)
+    assert outcome_a == "lost_claim"
+
+    with pg_engine.connect() as conn:
+        snap_count = conn.execute(
+            text("SELECT count(*) FROM snapshots WHERE link_id = :id"), {"id": link_id}
+        ).scalar_one()
+        job_row = conn.execute(
+            text("SELECT status, attempts, locked_at FROM jobs WHERE id = :id"),
+            {"id": job_id},
+        ).mappings().one()
+
+    assert snap_count == 0
+    assert job_row["status"] == "running"
+    assert job_row["attempts"] == 2
+    assert job_row["locked_at"] == worker_b_job.locked_at
