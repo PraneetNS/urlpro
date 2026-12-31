@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Docker Compose for production: ./scripts/prod ps, ./scripts/prod logs -f api, ...
+set -euo pipefail
+cd "$(dirname "$0")/.."
+env_file=()
+if [ -f .env.prod ]; then env_file=(--env-file .env.prod); fi
+exec docker compose "${env_file[@]}" -f docker-compose.prod.yml "$@"

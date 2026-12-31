@@ -9,6 +9,7 @@ import time
 import urllib.request
 from collections.abc import Callable
 from datetime import UTC, datetime
+from urllib.parse import urlsplit
 
 from worker.logging_utils import redact_sensitive_text
 
@@ -24,6 +25,18 @@ def _default_post(url: str, payload: bytes) -> None:
     )
     with urllib.request.urlopen(req, timeout=3.0):
         pass
+
+
+def _format_payload(url: str, alert: dict[str, str]) -> bytes:
+    """Slack and Discord each want their own field; everything else gets plain JSON."""
+    host = (urlsplit(url).hostname or "").lower()
+    line = f"[{alert['severity']}] Receipts {alert['service']}: {alert['message']}"
+    if host == "hooks.slack.com":
+        return json.dumps({"text": line}).encode("utf-8")
+    if host in ("discord.com", "discordapp.com"):
+        # Discord refuses messages over 2,000 characters.
+        return json.dumps({"content": line[:1900]}).encode("utf-8")
+    return json.dumps(alert).encode("utf-8")
 
 
 class AlertNotifier:
@@ -55,18 +68,34 @@ class AlertNotifier:
                 return False
             self._last_sent[event] = now
 
-        body = json.dumps(
+        body = _format_payload(
+            self.webhook_url,
             {
                 "service": self.service,
                 "event": event,
                 "severity": severity,
                 "message": redact_sensitive_text(message),
                 "timestamp": datetime.now(UTC).isoformat(),
-            }
-        ).encode("utf-8")
+            },
+        )
         try:
             self._post_fn(self.webhook_url, body)
             return True
         except Exception as exc:
             logger.warning("Alert webhook delivery failed for %s: %s", event, exc)
             return False
+
+
+def _send_test_alert() -> None:
+    from worker.config import get_worker_settings
+
+    url = get_worker_settings().alert_webhook_url
+    if not url:
+        raise SystemExit("ALERT_WEBHOOK_URL is not set.")
+    if not AlertNotifier(url).notify("test", "This is a test alert.", severity="info"):
+        raise SystemExit("The alert could not be delivered. Check ALERT_WEBHOOK_URL.")
+    print("Test alert sent.")
+
+
+if __name__ == "__main__":
+    _send_test_alert()

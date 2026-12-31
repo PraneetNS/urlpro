@@ -1,7 +1,15 @@
+# Keep at most 50 MB of logs per container.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   proxy:
     image: caddy:2.9-alpine
     restart: unless-stopped
+    logging: *logging
     ports:
       - "80:80"
       - "443:443"
@@ -22,6 +30,7 @@ services:
   db:
     image: pgvector/pgvector:pg17
     restart: unless-stopped
+    logging: *logging
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
@@ -36,12 +45,52 @@ services:
     networks:
       - internal
 
+  # Writes checked backups to ./backups on a schedule. Same image as the database, so the
+  # tools always match its version.
+  backup:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    logging: *logging
+    command: ["bash", "/scripts/backup.sh", "loop"]
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB}
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+    volumes:
+      - ./deploy/backup:/scripts:ro
+      - ./backups:/backups
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal
+
+  # Copies backups to another place. Turn on with COMPOSE_PROFILES=offsite.
+  offsite:
+    image: rclone/rclone:1
+    profiles: ["offsite"]
+    restart: unless-stopped
+    logging: *logging
+    entrypoint: ["sh", "/scripts/offsite.sh"]
+    environment:
+      BACKUP_OFFSITE_REMOTE: ${BACKUP_OFFSITE_REMOTE:-}
+    volumes:
+      - ./deploy/backup:/scripts:ro
+      - ./backups:/backups
+      - ./rclone:/config/rclone
+    networks:
+      - internal
+
   # Holds short-lived redirects and the click stream. "noeviction" keeps clicks from being
   # dropped silently; the API carries on without Redis if it is full or down.
   redis:
     image: redis:8-alpine
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
     restart: unless-stopped
+    logging: *logging
     volumes:
       - redis_data:/data
     healthcheck:
@@ -62,6 +111,7 @@ services:
       db:
         condition: service_healthy
     restart: "no"
+    logging: *logging
     networks:
       - internal
 
@@ -69,6 +119,7 @@ services:
     build:
       context: ./api
     restart: unless-stopped
+    logging: *logging
     command:
       [
         "uv",
@@ -127,6 +178,7 @@ services:
     build:
       context: ./worker
     restart: unless-stopped
+    logging: *logging
     environment:
       APP_ENV: production
       REDIS_URL: redis://redis:6379/0
@@ -135,11 +187,16 @@ services:
       EDGE_PURGE_URL: ${EDGE_PURGE_URL:-}
       EDGE_PURGE_TOKEN: ${EDGE_PURGE_TOKEN:-}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      BACKUP_DIR: /backups
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+      BACKUP_OFFSITE_REMOTE: ${BACKUP_OFFSITE_REMOTE:-}
       THREAT_FEEDS: ${THREAT_FEEDS:-}
       THREAT_FEED_INTERVAL_MINUTES: ${THREAT_FEED_INTERVAL_MINUTES:-60}
       WORKER_POLL_INTERVAL_SECONDS: ${WORKER_POLL_INTERVAL_SECONDS:-5}
       BOT_CONTACT_URL: ${BOT_CONTACT_URL:?BOT_CONTACT_URL must be set}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+    volumes:
+      - ./backups:/backups:ro
     depends_on:
       db:
         condition: service_healthy
@@ -152,6 +209,7 @@ services:
     build:
       context: ./worker
     restart: unless-stopped
+    logging: *logging
     command: ["uv", "run", "--frozen", "--no-dev", "python", "-m", "worker.analytics"]
     environment:
       APP_ENV: production
@@ -173,6 +231,7 @@ services:
     build:
       context: ./worker
     restart: unless-stopped
+    logging: *logging
     command: ["uv", "run", "--frozen", "--no-dev", "python", "-m", "worker.webhooks"]
     environment:
       APP_ENV: production
@@ -195,6 +254,7 @@ services:
         VITE_API_BASE_URL: ""
         VITE_REMOVAL_EMAIL: ${REMOVAL_CONTACT_EMAIL:?REMOVAL_CONTACT_EMAIL must be set}
     restart: unless-stopped
+    logging: *logging
     depends_on:
       api:
         condition: service_healthy

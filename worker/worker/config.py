@@ -36,6 +36,10 @@ class WorkerSettings(BaseSettings):
     # "name=https://..." pairs separated by spaces. Empty turns threat feeds off.
     threat_feeds: str = ""
     threat_feed_interval_minutes: int = 60
+    # Where to look for backups. Empty turns the check off.
+    backup_dir: str = ""
+    backup_interval_hours: int = 24
+    backup_offsite_remote: str = ""
     redis_url: str = ""
     # Only turn edge caching on together with a purge endpoint (Cloudflare's format).
     edge_cache_seconds: int = 0

@@ -9,6 +9,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
 from worker.alerts import AlertNotifier
+from worker.backups import find_backup_problem
 from worker.config import WorkerSettings, get_worker_settings
 from worker.hot_cache import CachePurger
 from worker.logging_utils import configure_structured_logging
@@ -17,6 +18,8 @@ from worker.threats import parse_feeds_setting, update_due_feeds
 
 configure_structured_logging("worker")
 logger = logging.getLogger("receipts.worker")
+
+BACKUP_CHECK_SECONDS = 3600
 
 
 def check_database(engine: Engine) -> bool:
@@ -41,6 +44,8 @@ def run_worker(
     purger = CachePurger(cfg, alerts)
     feeds = parse_feeds_setting(cfg.threat_feeds)
     next_feed_check = 0.0
+    # Leaves a new server an hour to make its first backup.
+    next_backup_check = time.monotonic() + BACKUP_CHECK_SECONDS
     running = True
     iterations = 0
 
@@ -60,6 +65,16 @@ def run_worker(
                 check_database(engine)
                 if once:
                     break
+                if cfg.backup_dir and time.monotonic() >= next_backup_check:
+                    next_backup_check = time.monotonic() + BACKUP_CHECK_SECONDS
+                    problem = find_backup_problem(
+                        cfg.backup_dir,
+                        interval_hours=cfg.backup_interval_hours,
+                        offsite=bool(cfg.backup_offsite_remote),
+                    )
+                    if problem is not None:
+                        logger.error("Backup problem: %s", problem)
+                        alerts.notify("backup_problem", problem)
                 if time.monotonic() >= next_feed_check:
                     next_feed_check = time.monotonic() + 60
                     blocked, errors = update_due_feeds(

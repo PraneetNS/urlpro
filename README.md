@@ -19,6 +19,10 @@ docker compose up --build
 - API health: `http://localhost:8000/health`
 - Web app: `http://localhost:5173`
 
+## Production
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for setup, backups, restores and updates.
+
 ## Local development (without Docker)
 
 Requires Python 3.12 (`uv`), Node.js 22+ (`npm`), and PostgreSQL with the `pgvector` extension.

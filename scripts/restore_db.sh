@@ -1,25 +1,52 @@
 #!/usr/bin/env bash
+# Restore a backup from the backups folder.
+#   ./scripts/restore_db.sh --check FILE   prove that a backup works; the live site is untouched
+#   ./scripts/restore_db.sh FILE           replace the live database (asks first; --yes skips that)
 set -euo pipefail
 
-# Restore a PostgreSQL custom-format dump created by backup_db.sh.
-if [ "$#" -lt 1 ]; then
-  echo "Usage: $0 <backup_file.dump>" >&2
-  exit 1
+prod="$(dirname "$0")/prod"
+mode=swap
+confirmed=no
+file=""
+for arg in "$@"; do
+  case "${arg}" in
+    --check) mode=check ;;
+    --yes) confirmed=yes ;;
+    -*) echo "Unknown option: ${arg}" >&2; exit 2 ;;
+    *) file="$(basename "${arg}")" ;;
+  esac
+done
+[ -n "${file}" ] || { echo "Usage: $0 [--check | --yes] FILE" >&2; exit 2; }
+
+if [ "${mode}" = check ]; then
+  exec "${prod}" exec -T backup bash /scripts/restore.sh check "${file}"
 fi
 
-BACKUP_FILE="$1"
-test -s "${BACKUP_FILE}" || { echo "Backup file not found or empty: ${BACKUP_FILE}" >&2; exit 1; }
+if [ "${confirmed}" != yes ]; then
+  echo "This replaces the live database with ${file}. The site is down while it runs."
+  read -r -p "Type 'restore' to continue: " answer
+  [ "${answer}" = restore ] || { echo "Nothing was changed."; exit 1; }
+fi
 
-COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.prod.yml}"
-POSTGRES_USER="${POSTGRES_USER:?POSTGRES_USER must be set}"
-POSTGRES_DB="${POSTGRES_DB:?POSTGRES_DB must be set}"
+app=(api worker analytics webhooks)
+start_app() { "${prod}" start "${app[@]}"; }
+"${prod}" stop "${app[@]}"
+# If anything below fails, bring the site back with whatever database is live.
+trap start_app EXIT
 
-echo "Restoring ${BACKUP_FILE} into database '${POSTGRES_DB}'..."
-docker compose -f "${COMPOSE_FILE}" exec -T db \
-  pg_restore -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" --clean --if-exists --no-owner --no-privileges \
-  < "${BACKUP_FILE}"
+"${prod}" exec -T backup bash /scripts/restore.sh swap "${file}"
+# An older backup may need newer tables.
+"${prod}" run --rm migrate
 
-echo "Restore complete. Verifying row counts..."
-docker compose -f "${COMPOSE_FILE}" exec -T db \
-  psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
-  "SELECT 'links' AS tbl, count(*) FROM links UNION ALL SELECT 'snapshots', count(*) FROM snapshots UNION ALL SELECT 'changes', count(*) FROM changes;"
+trap - EXIT
+start_app
+for _ in $(seq 60); do
+  if "${prod}" exec -T api python -c \
+    "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')" 2> /dev/null; then
+    echo "The site is back up."
+    exit 0
+  fi
+  sleep 1
+done
+echo "The database was restored, but the API is not healthy. See: ./scripts/prod logs api" >&2
+exit 1

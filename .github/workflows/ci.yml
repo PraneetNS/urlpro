@@ -328,7 +328,15 @@ jobs:
           code=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["code"])' "${create_resp}")
           echo "Created link before backup: ${code}"
 
-          chmod +x scripts/backup_db.sh scripts/restore_db.sh
+          # The schedule makes its first backup by itself.
+          for i in $(seq 30); do
+            docker compose -f docker-compose.prod.yml exec -T backup \
+              sh -c 'ls /backups/receipts_*.dump' && break
+            sleep 2
+          done
+          docker compose -f docker-compose.prod.yml exec -T backup sh -c 'ls /backups/receipts_*.dump'
+          docker compose -f docker-compose.prod.yml exec -T worker test -r /backups
+
           backup_file=$(./scripts/backup_db.sh | tail -n 1)
           echo "Backup file: ${backup_file}"
 
@@ -339,7 +347,12 @@ jobs:
           echo "Status after truncate (expected 404): ${gone}"
           test "${gone}" = "404"
 
-          ./scripts/restore_db.sh "${backup_file}"
+          # A table added after the backup must not get in the way of a restore.
+          docker compose -f docker-compose.prod.yml exec -T db \
+            psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
+            "CREATE TABLE later (link_id bigint REFERENCES links(id));"
+          ./scripts/restore_db.sh --check "${backup_file}"
+          ./scripts/restore_db.sh --yes "${backup_file}"
           restored=$(curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:80/${code}")
           echo "Status after restore (expected 302): ${restored}"
           test "${restored}" = "302"
