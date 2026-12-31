@@ -31,8 +31,22 @@ class Link(Base):
             "status IN ('active', 'dead', 'blocked', 'deleted')",
             name="ck_links_status",
         ),
+        CheckConstraint("redirect_type IN (301, 302)", name="ck_links_redirect_type"),
+        CheckConstraint("max_clicks IS NULL OR max_clicks > 0", name="ck_links_max_clicks"),
+        CheckConstraint(
+            "(gate_type IS NULL AND gate_hash IS NULL)"
+            " OR (gate_type = 'password' AND gate_hash IS NOT NULL)"
+            " OR (gate_type = 'code' AND gate_hash IS NULL)",
+            name="ck_links_gate",
+        ),
+        CheckConstraint(
+            "redirect_type = 302 OR (gate_type IS NULL AND starts_at IS NULL"
+            " AND expires_at IS NULL AND max_clicks IS NULL AND destination_rev = 0)",
+            name="ck_links_permanent_plain",
+        ),
         UniqueConstraint("code", name="uq_links_code"),
         Index("ix_links_next_check_at", "next_check_at"),
+        Index("ix_links_owner_id", "owner_id"),
     )
 
     id: Mapped[int] = mapped_column(
@@ -53,6 +67,21 @@ class Link(Base):
     first_failure_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    owner_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    redirect_type: Mapped[int] = mapped_column(Integer, server_default="302", nullable=False)
+    starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    max_clicks: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    click_count: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    gate_type: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    gate_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    destination_changed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    destination_rev: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
 
 
 class Snapshot(Base):
@@ -82,6 +111,7 @@ class Snapshot(Base):
     is_candidate: Mapped[bool] = mapped_column(
         Boolean, server_default=text("false"), nullable=False
     )
+    destination_rev: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
 
 
 class Change(Base):
@@ -114,6 +144,7 @@ class Change(Base):
     notice_worthy: Mapped[bool] = mapped_column(
         Boolean, server_default=text("false"), nullable=False
     )
+    destination_rev: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
 
 
 class NetChange(Base):
@@ -174,6 +205,7 @@ class RiskCheck(Base):
     checked_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+    destination_rev: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
 
 
 class Report(Base):
@@ -226,3 +258,94 @@ class Job(Base):
     attempts: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class User(Base):
+    __tablename__ = "users"
+    __table_args__ = (UniqueConstraint("email", name="uq_users_email"),)
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    email: Mapped[str] = mapped_column(String(254), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_user_sessions_token_hash"),
+        Index("ix_user_sessions_user_id", "user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class LinkEdit(Base):
+    __tablename__ = "link_edits"
+    __table_args__ = (Index("ix_link_edits_link_id", "link_id"),)
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    link_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
+    )
+    old_url: Mapped[str] = mapped_column(Text, nullable=False)
+    new_url: Mapped[str] = mapped_column(Text, nullable=False)
+    edited_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class GateCode(Base):
+    """A single-use access code. Only its hash is stored."""
+
+    __tablename__ = "gate_codes"
+    __table_args__ = (
+        UniqueConstraint("link_id", "code_hash", name="uq_gate_codes_link_id_code_hash"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    link_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
+    )
+    code_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AttemptCounter(Base):
+    """Fixed-window counters for guessing limits, shared by every API process."""
+
+    __tablename__ = "attempt_counters"
+    __table_args__ = (Index("ix_attempt_counters_window_start", "window_start"),)
+
+    key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    window_start: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False)

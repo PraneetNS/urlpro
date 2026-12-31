@@ -41,7 +41,24 @@ npm ci
 npm run dev
 ```
 
+## Owner controls
+
+Creating links needs no account. Whoever holds a link's owner token, or the account that
+claimed it, can manage it at `/manage/{code}`:
+
+- **Destination edits** are logged and shown on `/{code}+`, and the new page is checked from scratch.
+- **301 redirects** are refused on links with a schedule, expiry, click cap, gate or past edit.
+- **Click caps** do not count known bots, unfurlers or previews.
+- **Gates** ask for a password or a one-time code. The owner creates the codes and sends them;
+  Receipts sends no email or SMS. While a gate is on, the public receipt hides the destination.
+
+There is no email service, so addresses are not verified and forgotten passwords cannot be reset.
+
 ## Linting & tests
+
+The PostgreSQL tests need `DATABASE_URL` to point at a migrated test database. The worker tests
+empty its tables, so never use a real one.
+
 
 ```bash
 # API

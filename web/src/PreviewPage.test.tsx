@@ -29,6 +29,15 @@ const BASE_PREVIEW: LinkPreviewData = {
   last_checked_at: "2026-12-31T09:05:00Z",
   notice_worthy: false,
   changes: [],
+  availability: "open",
+  gate_type: null,
+  destination_hidden: false,
+  continue_url: "https://example.com/laptop",
+  redirect_type: 302,
+  starts_at: null,
+  expires_at: null,
+  max_clicks: null,
+  edits: [],
 };
 
 describe("PreviewPage", () => {
@@ -42,6 +51,7 @@ describe("PreviewPage", () => {
       ...BASE_PREVIEW,
       status: state === "dead" ? "dead" : state === "blocked" ? "blocked" : "active",
       state,
+      continue_url: state === "blocked" ? null : BASE_PREVIEW.continue_url,
       first_seen_at: state === "pending" ? null : BASE_PREVIEW.first_seen_at,
       last_checked_at: state === "pending" ? null : BASE_PREVIEW.last_checked_at,
     });
@@ -142,5 +152,45 @@ describe("PreviewPage", () => {
     const [, init] = fetchSpy.mock.calls[1];
     expect(init?.method).toBe("POST");
     expect(init?.body).toBe(JSON.stringify({ reason: "not_a_real_change", change_id: 42 }));
+  });
+
+  it("hides a gated destination but still shows that it was edited", async () => {
+    mockPreviewResponse({
+      ...BASE_PREVIEW,
+      target_url: null,
+      title: null,
+      gate_type: "password",
+      destination_hidden: true,
+      continue_url: "https://rcpt.example/Ab12Cd3",
+      edits: [{ old_url: null, new_url: null, edited_at: "2026-12-31T10:00:00Z" }],
+    });
+    render(<PreviewPage code="Ab12Cd3" />);
+    expect(await screen.findByText(/needs a password/i)).toBeInTheDocument();
+    expect(screen.getByText(/changed where this link goes/i)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /continue to page/i })).toHaveAttribute(
+      "href",
+      "https://rcpt.example/Ab12Cd3",
+    );
+  });
+
+  it("shows every destination edit and offers no way on when disabled", async () => {
+    mockPreviewResponse({
+      ...BASE_PREVIEW,
+      availability: "disabled",
+      continue_url: null,
+      edits: [
+        {
+          old_url: "https://example.com/first",
+          new_url: "https://example.com/laptop",
+          edited_at: "2026-12-31T10:00:00Z",
+        },
+      ],
+    });
+    render(<PreviewPage code="Ab12Cd3" />);
+    expect(await screen.findByText(/owner has disabled/i)).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Destination history" })).toHaveTextContent(
+      "From https://example.com/firstTo https://example.com/laptop",
+    );
+    expect(screen.queryByRole("link", { name: /continue to page/i })).not.toBeInTheDocument();
   });
 });

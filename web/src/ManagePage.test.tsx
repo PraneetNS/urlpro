@@ -1,0 +1,198 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { App } from "./App";
+import { parseCode, toLocalInput } from "./format";
+import type { ManagedLink } from "./ManagePage";
+
+const LINK: ManagedLink = {
+  code: "Ab12Cd3",
+  short_url: "https://rcpt.example/Ab12Cd3",
+  target_url: "https://example.com/old",
+  status: "active",
+  availability: "open",
+  redirect_type: 302,
+  starts_at: null,
+  expires_at: null,
+  max_clicks: null,
+  click_count: 0,
+  gate_type: null,
+  unused_gate_codes: 0,
+  claimed: false,
+  edits: [],
+  warnings: [],
+};
+
+type Reply = { status?: number; body: unknown };
+let requests: { method: string; path: string; body: unknown; token: string | undefined }[];
+
+function serve(routes: Record<string, Reply | ((body: never) => Reply)>) {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const method = init?.method ?? "GET";
+    const path = new URL(String(input)).pathname;
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    const token = (init?.headers as Record<string, string>)["X-Owner-Token"];
+    requests.push({ method, path, body, token });
+    const route = routes[`${method} ${path}`] ?? { status: 401, body: { detail: "No." } };
+    const reply = typeof route === "function" ? route(body as never) : route;
+    return new Response(JSON.stringify(reply.body), { status: reply.status ?? 200 });
+  });
+}
+
+const sent = (method: string) => requests.filter((r) => r.method === method);
+
+beforeEach(() => {
+  requests = [];
+  sessionStorage.clear();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  window.history.pushState({}, "", "/");
+});
+
+describe("ManagePage", () => {
+  function open(routes: Parameters<typeof serve>[0]) {
+    sessionStorage.setItem("rcpt-owner-Ab12Cd3", "tok");
+    window.history.pushState({}, "", "/manage/Ab12Cd3");
+    serve({ "GET /api/links/Ab12Cd3/manage": { body: LINK }, ...routes });
+    render(<App />);
+    return screen.findByLabelText("Destination URL");
+  }
+
+  it("asks for the owner token, then keeps it for this tab", async () => {
+    window.history.pushState({}, "", "/manage/Ab12Cd3");
+    serve({});
+    render(<App />);
+    const field = await screen.findByLabelText("Owner token");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    serve({ "GET /api/links/Ab12Cd3/manage": { body: LINK } });
+    fireEvent.change(field, { target: { value: " tok " } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(await screen.findByLabelText("Destination URL")).toHaveValue(LINK.target_url);
+    expect(requests.at(-1)?.token).toBe("tok");
+    expect(sessionStorage.getItem("rcpt-owner-Ab12Cd3")).toBe("tok");
+  });
+
+  it("changes the destination and shows the logged edit", async () => {
+    const url = "https://example.com/new";
+    const field = await open({
+      "PATCH /api/links/Ab12Cd3": {
+        body: {
+          ...LINK,
+          target_url: url,
+          edits: [{ old_url: LINK.target_url, new_url: url, edited_at: "2026-12-31T08:00:00Z" }],
+        },
+      },
+    });
+    fireEvent.change(field, { target: { value: url } });
+    fireEvent.click(screen.getByRole("button", { name: "Change destination" }));
+    expect(await screen.findByRole("region", { name: "Destination history" })).toHaveTextContent(
+      `${LINK.target_url} → ${url}`,
+    );
+    expect(sent("PATCH")[0].body).toEqual({ target_url: url });
+  });
+
+  it("sends only the rules that changed, with a time zone", async () => {
+    await open({ "PATCH /api/links/Ab12Cd3": { body: { ...LINK, max_clicks: 5 } } });
+    fireEvent.change(screen.getByLabelText("Click cap"), { target: { value: "5" } });
+    fireEvent.change(screen.getByLabelText(/^Expires/), { target: { value: "2030-01-02T03:04" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save rules" }));
+    expect(await screen.findByText(/0 of 5 clicks used/)).toBeInTheDocument();
+    expect(sent("PATCH")[0].body).toEqual({
+      max_clicks: 5,
+      expires_at: new Date("2030-01-02T03:04").toISOString(),
+    });
+  });
+
+  it("shows why the server refused a change", async () => {
+    await open({
+      "PATCH /api/links/Ab12Cd3": { status: 409, body: { detail: "Use 302 instead." } },
+    });
+    fireEvent.change(screen.getByLabelText("Redirect type"), { target: { value: "301" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save rules" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Use 302 instead.");
+  });
+
+  it("disables the link", async () => {
+    await open({
+      "POST /api/links/Ab12Cd3/disable": { body: { ...LINK, availability: "disabled" } },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Disable link now" }));
+    expect(await screen.findByRole("button", { name: "Enable link" })).toBeInTheDocument();
+  });
+
+  it("turns on one-time codes and shows new codes once", async () => {
+    const gated = { ...LINK, gate_type: "code" as const };
+    let current: ManagedLink = LINK;
+    await open({
+      "GET /api/links/Ab12Cd3/manage": () => ({ body: current }),
+      "PATCH /api/links/Ab12Cd3": () => ({ body: (current = gated) }),
+      "POST /api/links/Ab12Cd3/gate-codes": { status: 201, body: { codes: ["ABCDE-FGH23"] } },
+    });
+    fireEvent.change(screen.getByLabelText("Who can open this link"), {
+      target: { value: "code" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save access" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Create codes" }));
+    expect(await screen.findByText("ABCDE-FGH23")).toBeInTheDocument();
+    expect(sent("PATCH")[0].body).toEqual({ gate: { type: "code" } });
+  });
+});
+
+describe("AccountPage", () => {
+  it("signs in and lists links, including after a wrong password", async () => {
+    window.history.pushState({}, "", "/account");
+    let signedIn = false;
+    serve({
+      "POST /api/auth/login": (body: { password: string }) => {
+        signedIn = body.password === "right password";
+        return signedIn
+          ? { body: { email: "ada@example.com" } }
+          : { status: 401, body: { detail: "Wrong email or password." } };
+      },
+      "GET /api/auth/me": () =>
+        signedIn ? { body: { email: "ada@example.com" } } : { status: 401, body: {} },
+      "GET /api/auth/links": { body: [{ ...LINK, disabled: false }] },
+    });
+    render(<App />);
+    fireEvent.change(await screen.findByLabelText("Email"), {
+      target: { value: "ada@example.com" },
+    });
+    const password = screen.getByLabelText("Password");
+    fireEvent.change(password, { target: { value: "wrong" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Wrong email or password.");
+
+    fireEvent.change(password, { target: { value: "right password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("link", { name: "Manage" })).toHaveAttribute(
+      "href",
+      "/manage/Ab12Cd3",
+    );
+  });
+
+  it("claims a link from its full address", async () => {
+    window.history.pushState({}, "", "/account");
+    serve({
+      "GET /api/auth/me": { body: { email: "ada@example.com" } },
+      "GET /api/auth/links": { body: [] },
+      "POST /api/links/Ab12Cd3/claim": { body: LINK },
+    });
+    render(<App />);
+    fireEvent.change(await screen.findByLabelText("Short link or code"), {
+      target: { value: "https://rcpt.example/Ab12Cd3+" },
+    });
+    fireEvent.change(screen.getByLabelText("Owner token"), { target: { value: "tok" } });
+    fireEvent.click(screen.getByRole("button", { name: "Claim link" }));
+    await waitFor(() => expect(sent("POST")[0]?.body).toEqual({ owner_token: "tok" }));
+  });
+});
+
+it("reads codes from links and round-trips local times", () => {
+  for (const input of ["Ab12Cd3", " https://rcpt.example/Ab12Cd3 ", "rcpt.example/Ab12Cd3+"]) {
+    expect(parseCode(input)).toBe("Ab12Cd3");
+  }
+  const iso = "2030-06-01T10:30:00.000Z";
+  expect(new Date(toLocalInput(iso)).toISOString()).toBe(iso);
+});

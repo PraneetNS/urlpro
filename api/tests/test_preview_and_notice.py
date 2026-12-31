@@ -14,7 +14,7 @@ from sqlalchemy.pool import StaticPool
 from app.config import Settings
 from app.db import get_db
 from app.main import create_app
-from app.models import Change, Job, Link, NetChange, Report, RiskCheck, Snapshot
+from app.models import Base, Change, Link, NetChange, RiskCheck, Snapshot
 from app.security import hash_owner_token
 
 
@@ -24,16 +24,7 @@ def _make_client(*, admin_token: str = "") -> tuple[TestClient, sessionmaker[Ses
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    for table in (
-        Link.__table__,
-        Snapshot.__table__,
-        Change.__table__,
-        NetChange.__table__,
-        RiskCheck.__table__,
-        Report.__table__,
-        Job.__table__,
-    ):
-        table.create(bind=engine)
+    Base.metadata.create_all(engine)
 
     session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     settings = Settings(

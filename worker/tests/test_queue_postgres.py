@@ -1145,3 +1145,142 @@ def test_risk_empty_text_keeps_url_risk_on_failure_reruns_recheck_skips_token(
         == "skipped"
     )
     assert fetch_called is False
+
+
+def _page_fetch(body: str, *, on_fetch=lambda: None):
+    def _fetch(url: str) -> FetchResult:
+        on_fetch()
+        html = f"<html><head><title>Plan</title></head><body><p>{body}</p></body></html>"
+        return FetchResult(
+            final_url=url,
+            http_status=200,
+            content_type="text/html",
+            text=html,
+            byte_length=len(html),
+        )
+
+    return _fetch
+
+
+def _edit_destination(engine: Engine, link_id: int, url: str, now: datetime) -> None:
+    """The same writes the API makes when an owner repoints a link."""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE jobs SET status = 'completed', locked_at = NULL "
+                "WHERE link_id = :id AND status IN ('pending', 'running')"
+            ),
+            {"id": link_id},
+        )
+        conn.execute(
+            text(
+                "UPDATE links SET target_url = :url, destination_rev = destination_rev + 1, "
+                "destination_changed_at = :now WHERE id = :id"
+            ),
+            {"id": link_id, "url": url, "now": now},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO jobs (type, link_id, status, run_at) "
+                "VALUES ('initial_snapshot', :id, 'pending', :now)"
+            ),
+            {"id": link_id, "now": now},
+        )
+
+
+def test_edited_destination_is_rechecked_and_never_compared_with_the_old_page(
+    pg_engine: Engine,
+) -> None:
+    t0 = datetime.now(UTC) - timedelta(days=60)
+    link_id, _job_id = _insert_link_and_job(pg_engine, code="edit001", run_at=t0)
+
+    def _run(body: str, now: datetime) -> str:
+        job = claim_next_job(pg_engine, now=now)
+        assert job is not None
+        return process_job(
+            pg_engine,
+            job,
+            fetch_fn=_page_fetch(body),
+            robots_fn=lambda _u: "allow",
+            embed_fn=lambda texts: [[1.0, 0.0] for _ in texts],
+            now=now,
+        )
+
+    assert _run("The Pro plan costs $10 per month.", t0) == "completed"
+
+    edited_at = t0 + timedelta(days=50)
+    _edit_destination(pg_engine, link_id, "https://example.org/other", edited_at)
+    assert _run("The Basic plan costs $99 per month.", edited_at) == "completed"
+
+    # The check schedule starts again: one hour after the edit, not a weekly check.
+    first_recheck = edited_at + timedelta(hours=1)
+    with pg_engine.connect() as conn:
+        next_check = conn.execute(
+            text("SELECT next_check_at FROM links WHERE id = :id"), {"id": link_id}
+        ).scalar_one()
+    assert next_check == first_recheck
+
+    # Unchanged since the edit, although very different from the old destination.
+    assert _run("The Basic plan costs $99 per month.", first_recheck) == "unchanged"
+
+    # A real change on the new page is compared with the new page's first snapshot only.
+    t1 = edited_at + timedelta(hours=6)
+    assert _run("The Basic plan costs $120 per month.", t1) == "change_pending_confirmation"
+    t2 = t1 + timedelta(minutes=10)
+    assert _run("The Basic plan costs $120 per month.", t2) == "confirmed"
+    with pg_engine.connect() as conn:
+        net = conn.execute(
+            text("SELECT before_excerpt, after_excerpt FROM net_changes WHERE link_id = :id"),
+            {"id": link_id},
+        ).all()
+        revs = conn.execute(
+            text(
+                "SELECT (SELECT array_agg(DISTINCT destination_rev) FROM changes), "
+                "(SELECT array_agg(DISTINCT destination_rev ORDER BY destination_rev) "
+                " FROM snapshots), "
+                "(SELECT array_agg(DISTINCT destination_rev ORDER BY destination_rev) "
+                " FROM risk_checks)"
+            )
+        ).one()
+    assert len(net) == 1
+    assert "$99" in net[0][0] and "$120" in net[0][1]
+    assert tuple(revs) == ([1], [0, 1], [0, 1])
+
+
+@pytest.mark.parametrize("body", ["The old page has some text.", ""])
+@pytest.mark.parametrize("job_type", ["initial_snapshot", "recheck"])
+def test_edit_during_a_fetch_discards_everything_learned_from_the_old_page(
+    pg_engine: Engine, job_type: str, body: str
+) -> None:
+    now = datetime.now(UTC)
+    link_id, job_id = _insert_link_and_job(pg_engine, code="edit002", run_at=now)
+    with pg_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE jobs SET type = :type WHERE id = :id"), {"type": job_type, "id": job_id}
+        )
+    job = claim_next_job(pg_engine, now=now)
+    assert job is not None
+
+    outcome = process_job(
+        pg_engine,
+        job,
+        fetch_fn=_page_fetch(
+            body,
+            on_fetch=lambda: _edit_destination(
+                pg_engine, link_id, "https://example.org/other", now
+            ),
+        ),
+        robots_fn=lambda _u: "allow",
+        now=now,
+    )
+    assert outcome == "lost_claim"
+    with pg_engine.connect() as conn:
+        for table in ("snapshots", "risk_checks", "changes"):
+            count = conn.execute(
+                text(f"SELECT count(*) FROM {table} WHERE link_id = :id"), {"id": link_id}
+            ).scalar_one()
+            assert count == 0, table
+        row = conn.execute(
+            text("SELECT status, snapshot_skip_reason FROM links WHERE id = :id"), {"id": link_id}
+        ).one()
+    assert tuple(row) == ("active", None)

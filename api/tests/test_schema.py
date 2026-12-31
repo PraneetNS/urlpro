@@ -15,6 +15,17 @@ EXPECTED_TABLES: dict[str, set[str]] = {
         "snapshot_skip_reason",
         "consecutive_failures",
         "first_failure_at",
+        "owner_id",
+        "redirect_type",
+        "starts_at",
+        "expires_at",
+        "max_clicks",
+        "click_count",
+        "gate_type",
+        "gate_hash",
+        "disabled_at",
+        "destination_changed_at",
+        "destination_rev",
     },
     "snapshots": {
         "id",
@@ -26,6 +37,7 @@ EXPECTED_TABLES: dict[str, set[str]] = {
         "paragraphs",
         "content_hash",
         "is_candidate",
+        "destination_rev",
     },
     "changes": {
         "id",
@@ -39,6 +51,7 @@ EXPECTED_TABLES: dict[str, set[str]] = {
         "confirmed",
         "dismissed",
         "notice_worthy",
+        "destination_rev",
     },
     "net_changes": {
         "id",
@@ -58,6 +71,7 @@ EXPECTED_TABLES: dict[str, set[str]] = {
         "level",
         "reasons",
         "checked_at",
+        "destination_rev",
     },
     "reports": {
         "id",
@@ -77,6 +91,11 @@ EXPECTED_TABLES: dict[str, set[str]] = {
         "locked_at",
         "last_error",
     },
+    "users": {"id", "email", "password_hash", "created_at"},
+    "user_sessions": {"id", "user_id", "token_hash", "created_at", "expires_at"},
+    "link_edits": {"id", "link_id", "old_url", "new_url", "edited_at"},
+    "gate_codes": {"id", "link_id", "code_hash", "created_at", "used_at"},
+    "attempt_counters": {"key", "window_start", "attempts"},
 }
 
 
@@ -95,6 +114,6 @@ def test_alembic_has_single_head_revision() -> None:
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
     assert len(heads) == 1
-    assert heads[0] == "0008_net_changes_and_notice"
+    assert heads[0] == "0009_accounts_link_controls"
     for rev in script.walk_revisions():
         assert len(rev.revision) <= 32, f"Revision ID exceeds VARCHAR(32): {rev.revision}"

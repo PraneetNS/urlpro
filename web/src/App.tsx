@@ -1,5 +1,8 @@
 import { FormEvent, useState } from "react";
+import { AccountPage } from "./AccountPage";
 import { AdminPage } from "./AdminPage";
+import { API_BASE_URL, rememberOwnerToken } from "./api";
+import { ManagePage } from "./ManagePage";
 import { PreviewPage } from "./PreviewPage";
 import { PrivacyPage } from "./PrivacyPage";
 
@@ -8,11 +11,10 @@ interface CreatedLink {
   short_url: string;
   target_url: string;
   owner_token: string;
+  claimed?: boolean;
   snapshot_skipped?: boolean;
   warnings?: string[];
 }
-
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "http://localhost:8000";
 
 function parsePreviewCode(pathname: string): string | null {
   const match = /^\/([A-Za-z0-9_-]+)\+$/.exec(pathname);
@@ -26,6 +28,13 @@ export function App() {
   }
   if (path === "/privacy" || path === "/privacy/" || path === "/removal" || path === "/removal/") {
     return <PrivacyPage />;
+  }
+  if (path === "/account" || path === "/account/") {
+    return <AccountPage />;
+  }
+  const manageMatch = /^\/manage\/([A-Za-z0-9_-]+)\/?$/.exec(path);
+  if (manageMatch) {
+    return <ManagePage code={manageMatch[1]} />;
   }
   const previewCode = parsePreviewCode(path);
   if (previewCode) {
@@ -55,9 +64,10 @@ function CreateLinkPage() {
 
     setSubmitting(true);
     try {
-      const response = await fetch(`${API_BASE_URL.replace(/\/$/, "")}/api/links`, {
+      const response = await fetch(`${API_BASE_URL}/api/links`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        credentials: "include",
         body: JSON.stringify({ url: trimmed }),
       });
 
@@ -67,6 +77,7 @@ function CreateLinkPage() {
         return;
       }
 
+      rememberOwnerToken(data.code, data.owner_token);
       setResult(data);
     } catch {
       setError("Could not reach the Receipts API. Please try again.");
@@ -87,7 +98,12 @@ function CreateLinkPage() {
   return (
     <main className="rcpt-container">
       <header style={{ marginBottom: "1.5rem" }}>
-        <h1 style={{ marginBottom: "0.25rem" }}>Receipts</h1>
+        <div className="rcpt-header rcpt-tight">
+          <h1 style={{ margin: 0 }}>Receipts</h1>
+          <a href="/account" className="rcpt-btn">
+            Account
+          </a>
+        </div>
         <p style={{ marginTop: 0, color: "#475569" }}>
           A free short link that remembers what a page said when it was shared, and shows what changed since.
         </p>
@@ -143,6 +159,9 @@ function CreateLinkPage() {
               <a href={`/${result.code}+`} className="rcpt-btn">
                 View receipt (/{result.code}+)
               </a>
+              <a href={`/manage/${result.code}`} className="rcpt-btn">
+                Manage link
+              </a>
             </div>
           </div>
 
@@ -157,7 +176,10 @@ function CreateLinkPage() {
               </button>
             </div>
             <p className="rcpt-meta" style={{ color: "#92400e", marginTop: "0.35rem" }}>
-              Save this owner token now. It is shown only once and is required to delete this link.
+              Save this owner token now. It is shown only once.{" "}
+              {result.claimed
+                ? "This link is in your account, so the token is only a backup."
+                : "You need it to change, disable or claim this link."}
             </p>
           </div>
 

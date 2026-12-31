@@ -68,9 +68,12 @@ export function PrivacyPage() {
             Sensitive URLs &amp; accounts
           </h2>
           <p style={{ margin: 0, color: "#334155" }}>
-            Receipts does not require user accounts and does not snapshot URLs that contain
-            tokens, keys, or secrets in query parameters or fragments. Owner tokens are shown
-            once at link creation and only their cryptographic hash is stored.
+            You can create links without an account. If you make one, we store your email address
+            and a hash of your password, and set one sign-in cookie that lasts up to 30 days.
+            Receipts does not snapshot URLs that contain tokens, keys, or secrets in query
+            parameters or fragments. Owner tokens, link passwords and one-time codes are stored
+            only as hashes. To stop password guessing we count attempts under a hash of the
+            visitor&apos;s IP address, and delete old counts after about a day.
           </p>
         </section>
 

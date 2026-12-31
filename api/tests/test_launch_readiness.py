@@ -18,7 +18,7 @@ from app.config import Settings
 from app.db import get_db
 from app.logging_utils import JsonLogFormatter, redact_sensitive_text
 from app.main import create_app
-from app.models import Change, Job, Link, NetChange, Report, RiskCheck, Snapshot
+from app.models import Base, Job, Link
 from app.rate_limit import InMemoryRateLimiter
 
 
@@ -34,16 +34,7 @@ def _make_client(
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    for tbl in (
-        Link.__table__,
-        Snapshot.__table__,
-        Change.__table__,
-        NetChange.__table__,
-        RiskCheck.__table__,
-        Report.__table__,
-        Job.__table__,
-    ):
-        tbl.create(bind=engine)
+    Base.metadata.create_all(engine)
     sf = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
     cfg = settings or Settings(

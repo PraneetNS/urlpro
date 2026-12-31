@@ -139,7 +139,9 @@ def claim_next_job(
             conn.execute(
                 text(
                     """
-                SELECT target_url, status, snapshot_skip_reason, created_at,
+                SELECT target_url, status, snapshot_skip_reason,
+                       -- An edited destination starts its check schedule afresh.
+                       COALESCE(destination_changed_at, created_at) AS created_at,
                        consecutive_failures, first_failure_at
                 FROM links
                 WHERE id = :link_id
@@ -191,6 +193,24 @@ def _complete_claimed_job_in_tx(conn: Connection, job: ClaimedJob) -> bool:
         },
     )
     return res.rowcount == 1
+
+
+def _still_holds_claim_in_tx(conn: Connection, job: ClaimedJob) -> bool:
+    """Lock the job row and confirm the claim, for writes made before the job completes."""
+    row = conn.execute(
+        text(
+            """
+            SELECT 1 FROM jobs
+            WHERE id = :job_id
+              AND status = 'running'
+              AND locked_at = :locked_at
+              AND attempts = :attempts
+            FOR UPDATE
+            """
+        ),
+        {"job_id": job.id, "locked_at": job.locked_at, "attempts": job.attempts},
+    ).first()
+    return row is not None
 
 
 def complete_job(engine: Engine, job: ClaimedJob) -> bool:
@@ -311,7 +331,8 @@ def _insert_snapshot_in_tx(
                 title,
                 paragraphs,
                 content_hash,
-                is_candidate
+                is_candidate,
+                destination_rev
             )
             VALUES (
                 :link_id,
@@ -321,7 +342,8 @@ def _insert_snapshot_in_tx(
                 :title,
                 CAST(:paragraphs AS jsonb),
                 :content_hash,
-                :is_candidate
+                :is_candidate,
+                (SELECT destination_rev FROM links WHERE id = :link_id)
             )
             RETURNING id
             """
@@ -460,6 +482,7 @@ def _recompute_net_changes_in_tx(
                 SELECT id, title, paragraphs
                 FROM snapshots
                 WHERE link_id = :link_id AND is_candidate = FALSE
+                  AND destination_rev = (SELECT destination_rev FROM links WHERE id = :link_id)
                 ORDER BY fetched_at ASC, id ASC
                 LIMIT 1
                 """
@@ -476,6 +499,7 @@ def _recompute_net_changes_in_tx(
                 SELECT id, title, paragraphs
                 FROM snapshots
                 WHERE link_id = :link_id AND is_candidate = FALSE
+                  AND destination_rev = (SELECT destination_rev FROM links WHERE id = :link_id)
                 ORDER BY fetched_at DESC, id DESC
                 LIMIT 1
                 """
@@ -494,6 +518,7 @@ def _recompute_net_changes_in_tx(
                 SELECT kind, before_excerpt, after_excerpt
                 FROM changes
                 WHERE link_id = :link_id AND dismissed = TRUE
+                  AND destination_rev = (SELECT destination_rev FROM links WHERE id = :link_id)
                 UNION
                 SELECT kind, before_excerpt, after_excerpt
                 FROM net_changes
@@ -631,6 +656,8 @@ def _process_recheck_job(
 
     if not clean_paragraphs:
         with engine.begin() as conn:
+            if not _still_holds_claim_in_tx(conn, job):
+                return "lost_claim"
             _insert_risk_check_in_tx(
                 conn,
                 link_id=job.link_id,
@@ -647,6 +674,7 @@ def _process_recheck_job(
                 SELECT id, title, paragraphs, content_hash
                 FROM snapshots
                 WHERE link_id = :link_id AND is_candidate = FALSE
+                  AND destination_rev = (SELECT destination_rev FROM links WHERE id = :link_id)
                 ORDER BY fetched_at DESC, id DESC
                 LIMIT 1
                 """
@@ -740,7 +768,8 @@ def _process_recheck_job(
                         after_excerpt,
                         importance,
                         confirmed,
-                        notice_worthy
+                        notice_worthy,
+                        destination_rev
                     )
                     VALUES (
                         :link_id,
@@ -751,7 +780,8 @@ def _process_recheck_job(
                         :after_excerpt,
                         :importance,
                         FALSE,
-                        :notice_worthy
+                        :notice_worthy,
+                        (SELECT destination_rev FROM links WHERE id = :link_id)
                     )
                     """
                 ),
@@ -883,6 +913,8 @@ def _process_confirm_change_job(
 
     if not clean_paragraphs:
         with engine.begin() as conn:
+            if not _still_holds_claim_in_tx(conn, job):
+                return "lost_claim"
             _insert_risk_check_in_tx(
                 conn,
                 link_id=job.link_id,
@@ -1004,8 +1036,14 @@ def _insert_risk_check_in_tx(
     conn.execute(
         text(
             """
-            INSERT INTO risk_checks (link_id, level, reasons, checked_at)
-            VALUES (:link_id, :level, CAST(:reasons AS jsonb), :checked_at)
+            INSERT INTO risk_checks (link_id, level, reasons, checked_at, destination_rev)
+            VALUES (
+                :link_id,
+                :level,
+                CAST(:reasons AS jsonb),
+                :checked_at,
+                (SELECT destination_rev FROM links WHERE id = :link_id)
+            )
             """
         ),
         {

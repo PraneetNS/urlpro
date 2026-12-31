@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { downloadChangeCard } from "./changeCard";
 import { computeWordDiff } from "./diffHighlight";
+import { formatTimestampWithZone } from "./format";
 
 export interface ChangeItem {
   id: number;
@@ -11,6 +12,7 @@ export interface ChangeItem {
   from_fetched_at: string | null;
   to_fetched_at: string | null;
   notice_worthy: boolean;
+  earlier_destination?: boolean;
 }
 
 export interface RiskSummary {
@@ -21,7 +23,7 @@ export interface RiskSummary {
 
 export interface LinkPreviewData {
   code: string;
-  target_url: string;
+  target_url: string | null;
   status: string;
   state: "pending" | "unchanged" | "changed" | "dead" | "blocked" | "snapshot_skipped";
   created_at: string;
@@ -33,6 +35,15 @@ export interface LinkPreviewData {
   notice_worthy: boolean;
   risk?: RiskSummary | null;
   changes: ChangeItem[];
+  availability: "open" | "disabled" | "scheduled" | "expired" | "exhausted";
+  gate_type: "password" | "code" | null;
+  destination_hidden: boolean;
+  continue_url: string | null;
+  redirect_type: number;
+  starts_at: string | null;
+  expires_at: string | null;
+  max_clicks: number | null;
+  edits: { old_url: string | null; new_url: string | null; edited_at: string }[];
 }
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "http://localhost:8000";
@@ -61,22 +72,35 @@ const STATE_BADGES: Record<LinkPreviewData["state"], { label: string; className:
   snapshot_skipped: { label: "Snapshot skipped", className: "rcpt-pill rcpt-pill-skipped" },
 };
 
-function formatTimestampWithZone(iso: string | null): string {
-  if (!iso) {
-    return "an earlier check";
+/** Plain-language rules a visitor should know before opening the link. */
+function describeRules(data: LinkPreviewData): string[] {
+  const rules: string[] = [];
+  if (data.availability === "disabled") {
+    rules.push("The owner has disabled this link.");
   }
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) {
-    return iso;
+  if (data.availability === "scheduled") {
+    rules.push(`This link starts working on ${formatTimestampWithZone(data.starts_at)}.`);
   }
-  return new Intl.DateTimeFormat("en-US", {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    timeZoneName: "short",
-  }).format(date);
+  if (data.expires_at) {
+    const verb = data.availability === "expired" ? "expired" : "expires";
+    rules.push(`This link ${verb} on ${formatTimestampWithZone(data.expires_at)}.`);
+  }
+  if (data.availability === "exhausted") {
+    rules.push(`This link has reached its limit of ${data.max_clicks} clicks.`);
+  } else if (data.max_clicks) {
+    rules.push(`This link stops working after ${data.max_clicks} clicks.`);
+  }
+  if (data.gate_type) {
+    rules.push(
+      data.gate_type === "password"
+        ? "This link needs a password."
+        : "This link needs a one-time code.",
+    );
+  }
+  if (data.redirect_type === 301) {
+    rules.push("This is a permanent redirect, so browsers may skip later warnings.");
+  }
+  return rules;
 }
 
 interface PreviewPageProps {
@@ -188,8 +212,17 @@ export function PreviewPage({ code }: PreviewPageProps) {
       {data && (
         <>
           <section className="rcpt-card" aria-label="Link summary">
-            <h1 className="rcpt-title">{data.title ?? data.target_url}</h1>
-            <p className="rcpt-url">{data.target_url}</p>
+            <h1 className="rcpt-title">{data.title ?? data.target_url ?? `/${data.code}`}</h1>
+            {data.destination_hidden ? (
+              <p className="rcpt-meta">The owner hides the destination until the link opens.</p>
+            ) : (
+              <p className="rcpt-url">{data.target_url}</p>
+            )}
+            {describeRules(data).map((rule) => (
+              <p key={rule} className="rcpt-meta">
+                {rule}
+              </p>
+            ))}
             <p className="rcpt-meta">
               Link created: {formatTimestampWithZone(data.created_at)}
             </p>
@@ -235,10 +268,10 @@ export function PreviewPage({ code }: PreviewPageProps) {
               </div>
             )}
 
-            {data.state !== "blocked" && (
+            {data.continue_url && (
               <div className="rcpt-actions">
                 <a
-                  href={data.target_url}
+                  href={data.continue_url}
                   rel="noopener noreferrer"
                   className="rcpt-btn rcpt-btn-primary"
                 >
@@ -274,6 +307,24 @@ export function PreviewPage({ code }: PreviewPageProps) {
             </section>
           )}
 
+          {data.edits.length > 0 && (
+            <section className="rcpt-card" aria-label="Destination history">
+              <h2 className="rcpt-title">The owner changed where this link goes</h2>
+              {data.edits.map((edit) => (
+                <div key={edit.edited_at}>
+                  <p className="rcpt-meta">{formatTimestampWithZone(edit.edited_at)}</p>
+                  {edit.old_url && (
+                    <p className="rcpt-url">
+                      From {edit.old_url}
+                      <br />
+                      To {edit.new_url}
+                    </p>
+                  )}
+                </div>
+              ))}
+            </section>
+          )}
+
           {data.changes.length > 0 && (
             <section aria-label="Confirmed changes">
               <h2 className="rcpt-title" style={{ marginTop: "1rem" }}>
@@ -293,6 +344,9 @@ export function PreviewPage({ code }: PreviewPageProps) {
                       <span className="rcpt-pill rcpt-pill-changed">{label}</span>
                       <span className="rcpt-meta">Importance: {change.importance}</span>
                     </div>
+                    {change.earlier_destination && (
+                      <p className="rcpt-meta">Seen on an earlier destination of this link.</p>
+                    )}
 
                     {diff.before.length > 0 && (
                       <div className="rcpt-excerpt-box rcpt-excerpt-before">
@@ -341,7 +395,9 @@ export function PreviewPage({ code }: PreviewPageProps) {
                           downloadChangeCard(
                             {
                               code: data.code,
-                              targetUrl: data.target_url,
+                              targetUrl: change.earlier_destination
+                                ? "an earlier destination of this link"
+                                : (data.target_url ?? ""),
                               kindLabel: label,
                               beforeText: change.before_excerpt,
                               afterText: change.after_excerpt,

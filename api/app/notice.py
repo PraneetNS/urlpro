@@ -38,6 +38,7 @@ class NoticeChangeItem:
     from_fetched_at: datetime | None
     to_fetched_at: datetime | None
     notice_worthy: bool = False
+    destination_rev: int = 0
 
 
 def _clean(text: str) -> str:

@@ -1,0 +1,340 @@
+"""Accounts, cookie sessions and link ownership checks."""
+
+from __future__ import annotations
+
+import re
+import secrets
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from pydantic import BaseModel
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.config import Settings
+from app.db import get_db
+from app.models import Link, User, UserSession
+from app.rate_limit import get_client_ip
+from app.security import hash_password, hash_token, verify_owner_token, verify_password
+from app.throttle import Limit, client_subject, refund_attempt, reserve_attempt
+
+SESSION_COOKIE = "rcpt_session"
+SESSION_LIFETIME = timedelta(days=30)
+MIN_PASSWORD_LENGTH = 10
+MAX_PASSWORD_LENGTH = 256
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+# Compared against when an email is unknown, so timing does not reveal which emails exist.
+_DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(16))
+
+
+class CredentialsRequest(BaseModel):
+    email: str
+    password: str
+
+
+class UserResponse(BaseModel):
+    email: str
+
+
+class OwnedLinkItem(BaseModel):
+    code: str
+    short_url: str
+    target_url: str
+    status: str
+    disabled: bool
+    created_at: datetime
+
+
+class ClaimRequest(BaseModel):
+    owner_token: str
+
+
+def extract_bearer_token(
+    authorization: str | None,
+    fallback_header: str | None = None,
+) -> str | None:
+    if authorization:
+        scheme, _, value = authorization.partition(" ")
+        if scheme.lower() == "bearer" and value.strip():
+            return value.strip()
+    if fallback_header and fallback_header.strip():
+        return fallback_header.strip()
+    return None
+
+
+def as_utc(value: datetime | None) -> datetime | None:
+    """SQLite returns naive datetimes; everything stored is UTC."""
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value
+
+
+def too_many_attempts(retry_after: int) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail="Too many attempts. Try again later.",
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
+def optional_user(
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+) -> User | None:
+    token = request.cookies.get(SESSION_COOKIE)
+    if not token:
+        return None
+    return db.execute(
+        select(User)
+        .join(UserSession, UserSession.user_id == User.id)
+        .where(
+            UserSession.token_hash == hash_token(token),
+            UserSession.expires_at > datetime.now(UTC),
+        )
+    ).scalar_one_or_none()
+
+
+def require_user(user: Annotated[User | None, Depends(optional_user)]) -> User:
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Sign in required.")
+    return user
+
+
+def load_link_or_404(db: Session, code: str) -> Link:
+    link = db.execute(select(Link).where(Link.code == code)).scalar_one_or_none()
+    if link is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Link not found.")
+    return link
+
+
+def authorize_owner(link: Link, *, token: str | None, user: User | None) -> None:
+    """Allow the claiming account or whoever holds the owner token."""
+    if user is not None and link.owner_id == user.id:
+        return
+    if token:
+        if verify_owner_token(token, link.owner_token_hash):
+            return
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid owner token.")
+    if user is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="This link belongs to someone else."
+        )
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED, detail="Owner token or sign-in required."
+    )
+
+
+def _origin_of(url: str) -> str:
+    return "/".join(url.split("/")[:3]).lower()
+
+
+def build_origin_check(cfg: Settings) -> Callable[[Request], None]:
+    """Refuse browser writes from other sites. SameSite cookies are the first line of defence."""
+    allowed = {_origin_of(u) for u in (cfg.base_url, cfg.web_base_url, *cfg.cors_origin_list)}
+
+    def check_origin(request: Request) -> None:
+        origin = request.headers.get("origin")
+        if origin is not None and origin.lower() not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail="Request origin is not allowed."
+            )
+
+    return check_origin
+
+
+def register_account_routes(app: FastAPI, cfg: Settings) -> None:
+    check_origin = Depends(build_origin_check(cfg))
+    secure_cookie = cfg.base_url.lower().startswith("https://")
+
+    def _start_session(db: Session, response: Response, user: User) -> None:
+        now = datetime.now(UTC)
+        token = secrets.token_urlsafe(32)
+        db.execute(
+            delete(UserSession).where(UserSession.user_id == user.id, UserSession.expires_at <= now)
+        )
+        db.add(
+            UserSession(
+                user_id=user.id,
+                token_hash=hash_token(token),
+                expires_at=now + SESSION_LIFETIME,
+            )
+        )
+        db.commit()
+        response.set_cookie(
+            SESSION_COOKIE,
+            token,
+            max_age=int(SESSION_LIFETIME.total_seconds()),
+            path="/api",
+            secure=secure_cookie,
+            httponly=True,
+            samesite="strict",
+        )
+
+    @app.post(
+        "/api/auth/register",
+        response_model=UserResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[check_origin],
+        tags=["accounts"],
+    )
+    def register(
+        payload: CredentialsRequest,
+        request: Request,
+        response: Response,
+        db: Annotated[Session, Depends(get_db)],
+    ) -> UserResponse:
+        email = payload.email.strip().lower()
+        if len(email) > 254 or not email.isprintable() or not _EMAIL_RE.match(email):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Enter a valid email address.",
+            )
+        if not MIN_PASSWORD_LENGTH <= len(payload.password) <= MAX_PASSWORD_LENGTH:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"Password must be {MIN_PASSWORD_LENGTH} to {MAX_PASSWORD_LENGTH} characters."
+                ),
+            )
+        ip = client_subject(get_client_ip(request, cfg.trusted_proxy_list))
+        retry_after = reserve_attempt(db, [Limit("register_ip", ip, 10, 3600)])
+        if retry_after is not None:
+            raise too_many_attempts(retry_after)
+
+        user = User(email=email, password_hash=hash_password(payload.password))
+        db.add(user)
+        try:
+            db.flush()
+        except IntegrityError as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this email already exists.",
+            ) from exc
+        _start_session(db, response, user)
+        return UserResponse(email=user.email)
+
+    @app.post(
+        "/api/auth/login",
+        response_model=UserResponse,
+        dependencies=[check_origin],
+        tags=["accounts"],
+    )
+    def login(
+        payload: CredentialsRequest,
+        request: Request,
+        response: Response,
+        db: Annotated[Session, Depends(get_db)],
+    ) -> UserResponse:
+        email = payload.email.strip().lower().replace("\x00", "")
+        ip = client_subject(get_client_ip(request, cfg.trusted_proxy_list))
+        limits = [
+            Limit("login_ip", ip, 10, 900),
+            Limit("login_email", email, 50, 900),
+        ]
+        retry_after = reserve_attempt(db, limits)
+        if retry_after is not None:
+            raise too_many_attempts(retry_after)
+
+        user = db.execute(select(User).where(User.email == email)).scalar_one_or_none()
+        matches = len(payload.password) <= MAX_PASSWORD_LENGTH and verify_password(
+            payload.password, user.password_hash if user is not None else _DUMMY_PASSWORD_HASH
+        )
+        if user is None or not matches:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail="Wrong email or password."
+            )
+        refund_attempt(db, limits)
+        _start_session(db, response, user)
+        return UserResponse(email=user.email)
+
+    @app.post("/api/auth/logout", dependencies=[check_origin], tags=["accounts"])
+    def logout(
+        request: Request,
+        response: Response,
+        db: Annotated[Session, Depends(get_db)],
+    ) -> dict[str, bool]:
+        token = request.cookies.get(SESSION_COOKIE)
+        if token:
+            db.execute(delete(UserSession).where(UserSession.token_hash == hash_token(token)))
+            db.commit()
+        response.delete_cookie(
+            SESSION_COOKIE, path="/api", secure=secure_cookie, httponly=True, samesite="strict"
+        )
+        return {"signed_out": True}
+
+    @app.get("/api/auth/me", response_model=UserResponse, tags=["accounts"])
+    def me(user: Annotated[User, Depends(require_user)]) -> UserResponse:
+        return UserResponse(email=user.email)
+
+    @app.get("/api/auth/links", response_model=list[OwnedLinkItem], tags=["accounts"])
+    def my_links(
+        user: Annotated[User, Depends(require_user)],
+        db: Annotated[Session, Depends(get_db)],
+    ) -> list[OwnedLinkItem]:
+        links = (
+            db.execute(
+                select(Link)
+                .where(Link.owner_id == user.id, Link.status != "deleted")
+                .order_by(Link.id.desc())
+            )
+            .scalars()
+            .all()
+        )
+        base = cfg.base_url.rstrip("/")
+        return [
+            OwnedLinkItem(
+                code=link.code,
+                short_url=f"{base}/{link.code}",
+                target_url=link.target_url,
+                status=link.status,
+                disabled=link.disabled_at is not None,
+                created_at=link.created_at,
+            )
+            for link in links
+        ]
+
+    @app.post(
+        "/api/links/{code}/claim",
+        response_model=OwnedLinkItem,
+        dependencies=[check_origin],
+        tags=["accounts"],
+    )
+    def claim_link(
+        code: str,
+        payload: ClaimRequest,
+        user: Annotated[User, Depends(require_user)],
+        db: Annotated[Session, Depends(get_db)],
+    ) -> OwnedLinkItem:
+        link = db.execute(
+            select(Link).where(Link.code == code).with_for_update(key_share=True)
+        ).scalar_one_or_none()
+        if link is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Link not found.")
+        if not verify_owner_token(payload.owner_token.strip(), link.owner_token_hash):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail="Invalid owner token."
+            )
+        if link.status == "deleted":
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE, detail="This link has been deleted."
+            )
+        if link.owner_id is not None and link.owner_id != user.id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This link was already claimed by another account.",
+            )
+        link.owner_id = user.id
+        db.commit()
+        return OwnedLinkItem(
+            code=link.code,
+            short_url=f"{cfg.base_url.rstrip('/')}/{link.code}",
+            target_url=link.target_url,
+            status=link.status,
+            disabled=link.disabled_at is not None,
+            created_at=link.created_at,
+        )
