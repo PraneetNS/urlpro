@@ -41,15 +41,22 @@ jobs:
           uv run alembic upgrade head
           uv run alembic downgrade base
           uv run alembic upgrade head
-      - name: Verify live schema and health endpoint
+      - name: Verify live schema and pgvector extension
         run: |
           uv run python -c "
-          from sqlalchemy import create_engine, inspect
+          from sqlalchemy import create_engine, inspect, text
           from app.config import get_settings
           engine = create_engine(get_settings().database_url)
-          tables = set(inspect(engine).get_table_names())
+          insp = inspect(engine)
+          tables = set(insp.get_table_names())
           expected = {'links', 'snapshots', 'changes', 'risk_checks', 'reports', 'jobs', 'alembic_version'}
           assert expected.issubset(tables), f'Missing tables: {expected - tables}'
+          snapshot_cols = {c['name'] for c in insp.get_columns('snapshots')}
+          assert 'embeddings' not in snapshot_cols, f'Unexpected embeddings column: {snapshot_cols}'
+          with engine.connect() as conn:
+              ext = conn.execute(text(\"SELECT extname FROM pg_extension WHERE extname = 'vector'\")).scalar()
+          assert ext == 'vector', 'pgvector extension is not installed'
+          print('Schema and pgvector extension verified.')
           "
       - name: Run tests
         run: uv run pytest -v
@@ -91,3 +98,40 @@ jobs:
         run: npm test
       - name: Build
         run: npm run build
+
+  docker-compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Copy .env.example and start stack
+        run: |
+          cp .env.example .env
+          docker compose up --build -d
+      - name: Wait for services and verify health
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8000/health > /tmp/health.json 2>/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+          echo "=== docker compose ps -a ==="
+          docker compose ps -a
+          echo "=== GET /health ==="
+          cat /tmp/health.json
+          echo ""
+          grep -q '"database":"ok"' /tmp/health.json
+          migrate_exit=$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -a -q migrate)")
+          echo "migrate exit code: ${migrate_exit}"
+          test "${migrate_exit}" = "0"
+          for svc in db api worker web; do
+            state=$(docker inspect -f '{{.State.Status}}' "$(docker compose ps -a -q "${svc}")")
+            echo "${svc} state: ${state}"
+            test "${state}" = "running"
+          done
+      - name: Dump compose logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Tear down stack
+        if: always()
+        run: docker compose down -v

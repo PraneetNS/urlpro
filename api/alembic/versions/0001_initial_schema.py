@@ -9,7 +9,6 @@ from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
-from pgvector.sqlalchemy import Vector
 from sqlalchemy.dialects import postgresql
 
 revision: str = "0001_initial_schema"
@@ -61,7 +60,6 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column("content_hash", sa.String(length=64), nullable=True),
-        sa.Column("embeddings", Vector(384), nullable=True),
         sa.ForeignKeyConstraint(["link_id"], ["links.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
     )

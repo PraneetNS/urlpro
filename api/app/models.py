@@ -1,7 +1,6 @@
 from datetime import datetime
 from typing import Any
 
-from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -60,7 +59,6 @@ class Snapshot(Base):
         JSONB, server_default=text("'[]'::jsonb"), nullable=False
     )
     content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    embeddings: Mapped[list[float] | None] = mapped_column(Vector(384), nullable=True)
 
 
 class Change(Base):

@@ -18,7 +18,7 @@ services:
   migrate:
     build:
       context: ./api
-    command: ["uv", "run", "--frozen", "alembic", "upgrade", "head"]
+    command: ["uv", "run", "--frozen", "--no-dev", "alembic", "upgrade", "head"]
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-receipts}:${POSTGRES_PASSWORD:-receipts}@db:5432/${POSTGRES_DB:-receipts}
     depends_on:

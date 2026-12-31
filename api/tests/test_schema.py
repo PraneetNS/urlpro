@@ -22,7 +22,6 @@ EXPECTED_TABLES: dict[str, set[str]] = {
         "title",
         "paragraphs",
         "content_hash",
-        "embeddings",
     },
     "changes": {
         "id",
@@ -65,9 +64,10 @@ def test_models_define_all_spec_tables_and_columns() -> None:
     assert set(Base.metadata.tables.keys()) == set(EXPECTED_TABLES.keys())
     for table_name, expected_cols in EXPECTED_TABLES.items():
         actual_cols = set(Base.metadata.tables[table_name].columns.keys())
-        assert expected_cols.issubset(actual_cols), (
-            f"Table {table_name} missing columns: {expected_cols - actual_cols}"
+        assert actual_cols == expected_cols, (
+            f"Table {table_name} column mismatch: expected={expected_cols}, actual={actual_cols}"
         )
+    assert "embeddings" not in Base.metadata.tables["snapshots"].columns
 
 
 def test_alembic_has_single_head_revision() -> None:
