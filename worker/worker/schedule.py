@@ -1,4 +1,4 @@
-"""Check schedule and dead-link timing rules for Receipts."""
+"""Check schedule and dead-link timing rules for ShortTrace."""
 
 from __future__ import annotations
 

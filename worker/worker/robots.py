@@ -30,7 +30,7 @@ def check_robots_txt(
 ) -> RobotsDecision:
     """Check whether scheduled fetching of target_url is permitted by robots.txt.
 
-    - HTTP 200: honour robots.txt rules for ReceiptsBot.
+    - HTTP 200: honour robots.txt rules for ShortTraceBot.
     - HTTP 4xx: allowed.
     - HTTP 5xx or transport/fetch error: skip this round (do not count as failure).
     """

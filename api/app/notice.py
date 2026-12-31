@@ -223,7 +223,7 @@ def render_change_notice_html(
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="robots" content="noindex, nofollow" />
-  <title>Receipts notice — {safe_code}</title>
+  <title>ShortTrace notice — {safe_code}</title>
   <style>
     * {{ box-sizing: border-box; }}
     body {{
@@ -289,7 +289,7 @@ def render_change_notice_html(
       <a class="btn-secondary" href="{safe_preview}">View full receipt &amp; change card</a>
     </div>
     <footer>
-      Receipts records what our server saw at the times shown above.
+      ShortTrace records what our server saw at the times shown above.
       Pages can differ by place, device, or visitor.
     </footer>
   </main>
@@ -319,7 +319,7 @@ def render_risk_warning_html(
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="robots" content="noindex, nofollow" />
-  <title>Receipts risk warning — {safe_code}</title>
+  <title>ShortTrace risk warning — {safe_code}</title>
   <style>
     * {{ box-sizing: border-box; }}
     body {{
@@ -380,7 +380,7 @@ def render_risk_warning_html(
       <a class="btn-danger" href="{safe_target}" rel="noopener noreferrer">Continue anyway</a>
     </div>
     <footer>
-      Receipts automated risk signals reflect what our server saw at check time.
+      ShortTrace automated risk signals reflect what our server saw at check time.
     </footer>
   </main>
 </body>

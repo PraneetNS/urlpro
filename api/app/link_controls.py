@@ -505,7 +505,7 @@ def register_link_control_routes(app: FastAPI, cfg: Settings, cache: HotCache) -
             _change_destination(db, link, new_url, now)
             if link.snapshot_skip_reason is not None:
                 warnings.append(
-                    f"{link.snapshot_skip_reason} Receipts will not fetch or snapshot this link."
+                    f"{link.snapshot_skip_reason} ShortTrace will not fetch or snapshot this link."
                 )
         _check_permanent_allowed(db, link)
         if payload.redirect_type == 301:

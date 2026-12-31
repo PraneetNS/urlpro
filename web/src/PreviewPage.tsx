@@ -202,7 +202,7 @@ export function PreviewPage({ code }: PreviewPageProps) {
     <main className="rcpt-container">
       <header className="rcpt-header">
         <a href="/" className="rcpt-brand">
-          Receipts
+          ShortTrace
         </a>
         {data && (
           <span className={STATE_BADGES[data.state].className}>
@@ -275,7 +275,7 @@ export function PreviewPage({ code }: PreviewPageProps) {
             {data.state === "snapshot_skipped" && (
               <div className="rcpt-excerpt-box rcpt-excerpt-before" role="status">
                 <strong>Snapshot skipped:</strong>{" "}
-                {data.snapshot_skip_reason ?? "Receipts did not fetch or snapshot this link."}
+                {data.snapshot_skip_reason ?? "ShortTrace did not fetch or snapshot this link."}
               </div>
             )}
 

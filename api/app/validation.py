@@ -66,7 +66,7 @@ _OBFUSCATED_IP_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$", re.IGN
 
 
 class URLValidationError(ValueError):
-    """Raised when a submitted target URL violates Receipts URL policy."""
+    """Raised when a submitted target URL violates ShortTrace URL policy."""
 
 
 def _matches_domain(host: str, domains: set[str]) -> bool:

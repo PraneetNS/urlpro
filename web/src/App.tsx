@@ -109,7 +109,7 @@ function CreateLinkPage() {
       rememberOwnerToken(data.code, data.owner_token);
       setResult({ ...data, domain: domain || null });
     } catch {
-      setError("Could not reach the Receipts API. Please try again.");
+      setError("Could not reach the ShortTrace API. Please try again.");
     } finally {
       setSubmitting(false);
     }
@@ -128,7 +128,7 @@ function CreateLinkPage() {
     <main className="rcpt-container">
       <header style={{ marginBottom: "1.5rem" }}>
         <div className="rcpt-header rcpt-tight">
-          <h1 style={{ margin: 0 }}>Receipts</h1>
+          <h1 style={{ margin: 0 }}>ShortTrace</h1>
           <a href="/account" className="rcpt-btn">
             Account
           </a>
@@ -181,7 +181,7 @@ function CreateLinkPage() {
                   value={domain}
                   onChange={(e) => setDomain(e.target.value)}
                 >
-                  <option value="">Receipts</option>
+                  <option value="">ShortTrace</option>
                   {domains.map((name) => (
                     <option key={name} value={name}>
                       {name}

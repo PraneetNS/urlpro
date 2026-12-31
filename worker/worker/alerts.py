@@ -30,7 +30,7 @@ def _default_post(url: str, payload: bytes) -> None:
 def _format_payload(url: str, alert: dict[str, str]) -> bytes:
     """Slack and Discord each want their own field; everything else gets plain JSON."""
     host = (urlsplit(url).hostname or "").lower()
-    line = f"[{alert['severity']}] Receipts {alert['service']}: {alert['message']}"
+    line = f"[{alert['severity']}] ShortTrace {alert['service']}: {alert['message']}"
     if host == "hooks.slack.com":
         return json.dumps({"text": line}).encode("utf-8")
     if host in ("discord.com", "discordapp.com"):

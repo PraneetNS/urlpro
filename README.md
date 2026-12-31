@@ -1,4 +1,4 @@
-# Receipts
+# ShortTrace
 
 A free short link that remembers what a page said when it was shared, shows what changed since, and warns about suspicious destinations.
 
@@ -54,7 +54,7 @@ claimed it, can manage it at `/manage/{code}`:
 - **301 redirects** are refused on links with a schedule, expiry, click cap, gate or past edit.
 - **Click caps** do not count known bots, unfurlers or previews.
 - **Gates** ask for a password or a one-time code. The owner creates the codes and sends them;
-  Receipts sends no email or SMS. While a gate is on, the public receipt hides the destination.
+  ShortTrace sends no email or SMS. While a gate is on, the public receipt hides the destination.
 
 - **Routing** sends visitors elsewhere by country, region, language, device or a weighted split.
   Order: place and language, device, split test, main destination. Each destination gets its own
@@ -87,7 +87,7 @@ Sign in and open `/developer` to manage these. API docs are at `/docs` on the AP
 - **API tokens** go in `Authorization: Bearer rcpt_...` and only work for their scopes.
 - **`Idempotency-Key`** on `POST /api/links` and `POST /api/links/bulk` makes a retry return the
   first result for 24 hours. Owner tokens are never stored, so a retry does not repeat them.
-- **Webhooks** are signed: `Receipts-Signature: t=<time>,v1=<hmac>`, an HMAC-SHA256 of
+- **Webhooks** are signed: `ShortTrace-Signature: t=<time>,v1=<hmac>`, an HMAC-SHA256 of
   `<time>.<body>` with the webhook's secret. Failed deliveries are retried 5 times over 15 hours.
 - **QR codes**: `GET /api/links/{code}/qr.svg`. Scans are counted separately.
 

@@ -1,4 +1,4 @@
-"""Hardened outbound HTTP/HTTPS fetcher for Receipts.
+"""Hardened outbound HTTP/HTTPS fetcher for ShortTrace.
 
 This is the ONLY module allowed to make outbound page requests.
 Address blocking is hardcoded and cannot be disabled by any setting or environment variable.
@@ -31,7 +31,7 @@ ALLOWED_CONTENT_TYPES: frozenset[str] = frozenset(
 )
 RDAP_CONTENT_TYPES: frozenset[str] = frozenset({"application/rdap+json", "application/json"})
 REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
-USER_AGENT_PREFIX: str = "ReceiptsBot/0.1"
+USER_AGENT_PREFIX: str = "ShortTraceBot/0.1"
 
 
 def get_user_agent(contact_url: str | None = None) -> str:

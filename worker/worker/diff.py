@@ -1,4 +1,4 @@
-"""Six-step change detection engine for Receipts.
+"""Six-step change detection engine for ShortTrace.
 
 1. Normalize and drop volatile noise (ads, view counters, relative timestamps).
 2. Short-circuit if normalized title + content hash match.

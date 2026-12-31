@@ -56,7 +56,7 @@ def run_worker(
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
 
-    logger.info("Receipts worker started (poll interval=%ss)", cfg.worker_poll_interval_seconds)
+    logger.info("ShortTrace worker started (poll interval=%ss)", cfg.worker_poll_interval_seconds)
 
     try:
         while running:
@@ -118,7 +118,7 @@ def run_worker(
             time.sleep(cfg.worker_poll_interval_seconds)
     finally:
         engine.dispose()
-        logger.info("Receipts worker stopped")
+        logger.info("ShortTrace worker stopped")
 
 
 if __name__ == "__main__":

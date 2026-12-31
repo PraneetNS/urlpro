@@ -76,12 +76,13 @@ def test_delivery_is_signed_and_marked_delivered(engine: Engine) -> None:
     assert deliver_next(engine, post_fn=lambda *a: sent.append(a) or 204, now=T0) == "delivered"
     url, body, headers = sent[0]
     assert url == "https://hooks.example/in?token=abc"
-    timestamp, signature = (part.split("=")[1] for part in headers["Receipts-Signature"].split(","))
+    sig_parts = headers["ShortTrace-Signature"].split(",")
+    timestamp, signature = (part.split("=")[1] for part in sig_parts)
     signed = f"{timestamp}.".encode() + body
     assert signature == hmac.new(SECRET.encode(), signed, hashlib.sha256).hexdigest()
     payload = json.loads(body)
     assert (payload["event"], payload["code"], payload["n"]) == ("link.broken", "hook001", 1)
-    assert headers["Receipts-Delivery"] == str(payload["id"])
+    assert headers["ShortTrace-Delivery"] == str(payload["id"])
     assert deliver_next(engine, post_fn=lambda *_a: 200, now=T0 + timedelta(days=1)) is None
 
 
@@ -92,7 +93,7 @@ def test_failed_deliveries_are_retried_then_given_up(engine: Engine, failure) ->
     ids = []
 
     def post(_url: str, _body: bytes, headers: dict[str, str]) -> int:
-        ids.append(headers["Receipts-Delivery"])
+        ids.append(headers["ShortTrace-Delivery"])
         if isinstance(failure, Exception):
             raise failure
         return failure
@@ -161,7 +162,7 @@ def test_post_json_connects_to_the_checked_address_and_ignores_redirects() -> No
     status = post_json(
         "https://hooks.example/in",
         b'{"a":1}',
-        {"Receipts-Event": "ping"},
+        {"ShortTrace-Event": "ping"},
         resolver=lambda _h, _p: ["93.184.215.14"],
         transport_factory=lambda: httpx.MockTransport(handler),
     )
@@ -180,7 +181,7 @@ def test_two_senders_never_send_the_same_delivery(engine: Engine) -> None:
 
     def work() -> None:
         while deliver_next(
-            engine, post_fn=lambda _u, _b, h: sent.append(h["Receipts-Delivery"]) or 200, now=T0
+            engine, post_fn=lambda _u, _b, h: sent.append(h["ShortTrace-Delivery"]) or 200, now=T0
         ):
             pass
 

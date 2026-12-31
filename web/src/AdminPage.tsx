@@ -121,7 +121,7 @@ export function AdminPage() {
     <main className="rcpt-container">
       <header className="rcpt-header">
         <a href="/" className="rcpt-brand">
-          Receipts Admin
+          ShortTrace Admin
         </a>
         <span className="rcpt-pill rcpt-pill-pending">Protected</span>
       </header>

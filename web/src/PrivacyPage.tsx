@@ -41,7 +41,7 @@ export function PrivacyPage() {
     <main className="rcpt-container">
       <header className="rcpt-header">
         <a href="/" className="rcpt-brand">
-          Receipts
+          ShortTrace
         </a>
         <a href="/" className="rcpt-btn">
           Create link
@@ -54,9 +54,9 @@ export function PrivacyPage() {
         </h1>
 
         <section>
-          <h2 style={{ fontSize: "1rem", marginBottom: "0.35rem" }}>What Receipts records</h2>
+          <h2 style={{ fontSize: "1rem", marginBottom: "0.35rem" }}>What ShortTrace records</h2>
           <p style={{ margin: 0, color: "#334155" }}>
-            When a short link is created, Receipts fetches the public destination page and stores
+            When a short link is created, ShortTrace fetches the public destination page and stores
             what our server saw at that time. Full snapshot text stays private; public receipt
             pages only display short changed excerpts (up to 200 characters) and carry{" "}
             <code>noindex</code> tags.
@@ -72,7 +72,7 @@ export function PrivacyPage() {
             and a hash of your password, and set one sign-in cookie that lasts up to 30 days. You
             can delete your account on the account page. Copies in our database backups
             disappear when those backups expire.
-            Receipts does not snapshot URLs that contain tokens, keys, or secrets in query
+            ShortTrace does not snapshot URLs that contain tokens, keys, or secrets in query
             parameters or fragments. Owner tokens, link passwords and one-time codes are stored
             only as hashes. To stop password guessing we count attempts under a hash of the
             visitor&apos;s IP address, and delete old counts after about a day. Links that run a
@@ -95,7 +95,7 @@ export function PrivacyPage() {
           </h2>
           <p style={{ margin: 0, color: "#334155" }}>
             Scheduled re-checks honour <code>robots.txt</code>. Pages can differ by place, device,
-            or visitor, so Receipts describes what our server saw and never claims legal proof.
+            or visitor, so ShortTrace describes what our server saw and never claims legal proof.
           </p>
         </section>
 

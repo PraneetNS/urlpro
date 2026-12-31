@@ -62,7 +62,7 @@ export function renderChangeCardDataUrl(input: ChangeCardInput): string | null {
   // Header
   ctx.fillStyle = "#0f172a";
   ctx.font = "bold 22px system-ui, sans-serif";
-  ctx.fillText("Receipts · What we saw", 48, 66);
+  ctx.fillText("ShortTrace · What we saw", 48, 66);
 
   ctx.fillStyle = "#92400e";
   ctx.font = "bold 14px system-ui, sans-serif";
@@ -125,7 +125,7 @@ export function downloadChangeCard(input: ChangeCardInput, changeId: number): bo
   }
   const link = document.createElement("a");
   link.href = dataUrl;
-  link.download = `receipts-${input.code}-change-${changeId}.png`;
+  link.download = `shorttrace-${input.code}-change-${changeId}.png`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);

@@ -19,7 +19,7 @@ describe("App create page", () => {
   it("renders the create form and promise limit notice", () => {
     replyToCreate({}, 201);
     render(<App />);
-    expect(screen.getByRole("heading", { name: "Receipts" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "ShortTrace" })).toBeInTheDocument();
     expect(screen.getByLabelText(/destination url/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /create short link/i })).toBeInTheDocument();
     expect(screen.getByText(/what our server saw/i)).toBeInTheDocument();
@@ -68,7 +68,7 @@ describe("App create page", () => {
           owner_token: "owner-tok",
           snapshot_skipped: true,
           warnings: [
-            "URL contains sensitive query parameter 'api_key'. Receipts will not fetch or snapshot this link.",
+            "URL contains sensitive query parameter 'api_key'. ShortTrace will not fetch or snapshot this link.",
           ],
         }, 201);
 

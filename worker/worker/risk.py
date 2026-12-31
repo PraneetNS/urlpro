@@ -1,4 +1,4 @@
-"""Explainable rule-based scam and risk assessment for Receipts (V1, no LightGBM yet).
+"""Explainable rule-based scam and risk assessment for ShortTrace (V1, no LightGBM yet).
 
 Returns risk level ('low', 'caution', or 'high') with explicit reasons. Never uses the word 'safe'.
 All outbound RDAP lookups go through worker.fetcher so SSRF, IP-pinning, and deadline rules apply.

@@ -103,10 +103,10 @@ def deliver_next(
         separators=(",", ":"),
     ).encode()
     headers = {
-        "Receipts-Event": row.event,
+        "ShortTrace-Event": row.event,
         # The same for every retry, so receivers can ignore repeats.
-        "Receipts-Delivery": str(row.id),
-        "Receipts-Signature": sign(row.secret, int(current.timestamp()), body),
+        "ShortTrace-Delivery": str(row.id),
+        "ShortTrace-Signature": sign(row.secret, int(current.timestamp()), body),
     }
     response_status: int | None = None
     error: str | None = None

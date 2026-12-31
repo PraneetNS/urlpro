@@ -369,7 +369,7 @@ def create_app(
 
     cache = hot_cache or HotCache(cfg, alerts)
 
-    app = FastAPI(title="Receipts API", version="0.1.0")
+    app = FastAPI(title="ShortTrace API", version="0.1.0")
 
     app.add_middleware(
         CORSMiddleware,

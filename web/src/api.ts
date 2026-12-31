@@ -28,7 +28,7 @@ interface ApiOptions {
   ownerToken?: string | null;
 }
 
-/** Call the Receipts API with the sign-in cookie. Throws ApiError with a readable message. */
+/** Call the ShortTrace API with the sign-in cookie. Throws ApiError with a readable message. */
 export async function api<T>(path: string, options: ApiOptions = {}): Promise<T> {
   const headers: Record<string, string> = {};
   if (options.body !== undefined) {
@@ -46,7 +46,7 @@ export async function api<T>(path: string, options: ApiOptions = {}): Promise<T>
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
     });
   } catch {
-    throw new ApiError(0, "Could not reach the Receipts API. Please try again.");
+    throw new ApiError(0, "Could not reach the ShortTrace API. Please try again.");
   }
   const data = (await response.json().catch(() => ({}))) as { detail?: unknown };
   if (!response.ok) {

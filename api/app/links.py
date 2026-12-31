@@ -183,7 +183,9 @@ def create_link(
             db.add(Job(type="initial_snapshot", link_id=link.id, status="pending", attempts=0))
         db.flush()
         warnings = (
-            [f"{skip_reason} Receipts will not fetch or snapshot this link."] if skip_reason else []
+            [f"{skip_reason} ShortTrace will not fetch or snapshot this link."]
+            if skip_reason
+            else []
         )
         return NewLink(link, owner_token, warnings)
 

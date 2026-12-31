@@ -52,7 +52,7 @@ export function AccountPage() {
     <main className="rcpt-container">
       <header className="rcpt-header">
         <a href="/" className="rcpt-brand">
-          Receipts
+          ShortTrace
         </a>
         {email && (
           <button type="button" className="rcpt-btn" onClick={signOut}>

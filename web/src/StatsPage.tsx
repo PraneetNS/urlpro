@@ -73,7 +73,7 @@ export function StatsPage({ code }: { code: string }) {
     <main className="rcpt-container">
       <header className="rcpt-header">
         <a href="/" className="rcpt-brand">
-          Receipts
+          ShortTrace
         </a>
         <a href={linkPage("manage", code)} className="rcpt-btn">
           Manage link

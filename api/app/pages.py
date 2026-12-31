@@ -37,7 +37,7 @@ def _page(title: str, body: str) -> str:
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="robots" content="noindex, nofollow" />
-  <title>{html.escape(title)} — Receipts</title>
+  <title>{html.escape(title)} — ShortTrace</title>
   <style>{_STYLE}</style>
 </head>
 <body>

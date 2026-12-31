@@ -44,7 +44,7 @@ def test_bot_user_agent_is_configurable_and_never_uses_receipts_invalid(
     monkeypatch.delenv("BOT_CONTACT_URL", raising=False)
     default_ua = get_user_agent()
     assert "receipts.invalid" not in default_ua.lower()
-    assert default_ua.startswith("ReceiptsBot/")
+    assert default_ua.startswith("ShortTraceBot/")
 
     monkeypatch.setenv("BOT_CONTACT_URL", "https://links.example.com/privacy")
     configured_ua = get_user_agent()

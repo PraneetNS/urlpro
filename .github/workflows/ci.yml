@@ -211,7 +211,7 @@ jobs:
           test "${web_status}" = "running"
           test "${web_restarts}" = "0"
 
-          curl -fsS http://localhost:5173/ | grep -q '<title>Receipts</title>'
+          curl -fsS http://localhost:5173/ | grep -q '<title>ShortTrace</title>'
           curl -fsS http://localhost:5173/src/App.tsx | grep -q 'Create short link'
           echo "=== docker compose ps -a ==="
           docker compose ps -a
@@ -298,8 +298,8 @@ jobs:
         env:
           ADMIN_TOKEN: prod-ci-strong-admin-token-987654
         run: |
-          curl -fsS http://127.0.0.1:80/ | grep -q '<title>Receipts</title>'
-          curl -fsS http://127.0.0.1:80/privacy | grep -q '<title>Receipts</title>'
+          curl -fsS http://127.0.0.1:80/ | grep -q '<title>ShortTrace</title>'
+          curl -fsS http://127.0.0.1:80/privacy | grep -q '<title>ShortTrace</title>'
           curl -fsS http://127.0.0.1:80/api/info | grep -q 'abuse@example.com'
           curl -fsS -H "Authorization: Bearer ${ADMIN_TOKEN}" http://127.0.0.1:80/api/admin/metrics | grep -q '"jobs_pending"'
       - name: Verify custom domains serve nothing until verified

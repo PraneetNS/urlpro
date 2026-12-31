@@ -74,7 +74,7 @@ export function PagesPage() {
     <main className="rcpt-container">
       <header className="rcpt-header">
         <a href="/" className="rcpt-brand">
-          Receipts
+          ShortTrace
         </a>
         <a href="/account" className="rcpt-btn">
           Account
