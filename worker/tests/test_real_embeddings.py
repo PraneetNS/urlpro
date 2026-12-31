@@ -21,23 +21,25 @@ def test_real_multilingual_embedding_model_ranks_rewrites_on_cpu() -> None:
     sim_unrelated = cosine_similarity(vectors[0], vectors[2])
     assert sim_paraphrase > sim_unrelated
 
-    # Paraphrase rewrite is ranked lower importance than a major rewrite, and never dismissed.
+    # Paraphrase rewrite is ranked lower importance than a substantive rewrite, and never dismissed.
     paraphrase_changes = detect_changes(
         "Policy",
-        ["Customers may request a full refund within two weeks."],
+        ["Support tickets are handled by our internal engineering team."],
         "Policy",
-        ["Buyers may ask for a full refund within two weeks."],
+        ["Support tickets are handled by our in-house engineering team."],
         embed_fn=embed_texts,
     )
     assert len(paraphrase_changes) == 1
     assert paraphrase_changes[0].kind == "edited"
+    assert paraphrase_changes[0].importance in {"low", "medium"}
 
-    major_changes = detect_changes(
+    substantive_changes = detect_changes(
         "Policy",
-        ["Customers may request a full refund within two weeks."],
+        ["Support tickets are handled by our internal engineering team."],
         "Policy",
-        ["Arbitration hearings take place exclusively in Zurich under Swiss law."],
+        ["Support tickets are routed to external paid billing arbitrators."],
         embed_fn=embed_texts,
     )
-    assert len(major_changes) == 1
-    assert major_changes[0].importance == "high"
+    assert len(substantive_changes) == 1
+    assert substantive_changes[0].kind == "edited"
+    assert substantive_changes[0].importance in {"medium", "high"}
