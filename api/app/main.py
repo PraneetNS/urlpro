@@ -13,12 +13,10 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.db import check_db_connection, get_db
-from app.models import Change, Job, Link, Report, RiskCheck, Snapshot
+from app.models import Change, Job, Link, NetChange, Report, RiskCheck, Snapshot
 from app.notice import (
     NoticeChangeItem,
     cap_excerpt_pair,
-    compute_net_notice_changes,
-    is_notice_worthy,
     render_change_notice_html,
     render_risk_warning_html,
 )
@@ -29,6 +27,7 @@ from app.security import (
     hash_owner_token,
     verify_owner_token,
 )
+from app.url_risk import assess_url_risk
 from app.validation import URLValidationError, detect_sensitive_url_reason, validate_target_url
 
 MAX_CODE_GENERATION_ATTEMPTS = 8
@@ -161,6 +160,49 @@ def _load_confirmed_changes(db: Session, link_id: int) -> list[NoticeChangeItem]
                     snaps[r.from_snapshot].fetched_at if r.from_snapshot in snaps else None
                 ),
                 to_fetched_at=snaps[r.to_snapshot].fetched_at if r.to_snapshot in snaps else None,
+                notice_worthy=bool(r.notice_worthy),
+            )
+        )
+    return items
+
+
+def _load_net_notice_changes(db: Session, link_id: int) -> list[NoticeChangeItem]:
+    rows = (
+        db.execute(
+            select(NetChange)
+            .where(
+                NetChange.link_id == link_id,
+                NetChange.notice_worthy.is_(True),
+                NetChange.dismissed.is_(False),
+            )
+            .order_by(NetChange.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    if not rows:
+        return []
+
+    snap_ids = {r.from_snapshot for r in rows} | {r.to_snapshot for r in rows}
+    snaps = {
+        s.id: s
+        for s in db.execute(select(Snapshot).where(Snapshot.id.in_(snap_ids))).scalars().all()
+    }
+    items: list[NoticeChangeItem] = []
+    for r in rows:
+        b_ex, a_ex = cap_excerpt_pair(r.before_excerpt, r.after_excerpt)
+        items.append(
+            NoticeChangeItem(
+                id=r.id,
+                kind=r.kind,
+                before_excerpt=b_ex,
+                after_excerpt=a_ex,
+                importance=r.importance,
+                from_fetched_at=(
+                    snaps[r.from_snapshot].fetched_at if r.from_snapshot in snaps else None
+                ),
+                to_fetched_at=snaps[r.to_snapshot].fetched_at if r.to_snapshot in snaps else None,
+                notice_worthy=True,
             )
         )
     return items
@@ -263,6 +305,7 @@ def create_app(
 
         owner_token = generate_owner_token()
         owner_token_hash = hash_owner_token(owner_token)
+        url_risk = assess_url_risk(target_url)
 
         created_link: Link | None = None
         for _ in range(MAX_CODE_GENERATION_ATTEMPTS):
@@ -278,6 +321,13 @@ def create_app(
                 with db.begin_nested():
                     db.add(candidate)
                     db.flush()
+                    db.add(
+                        RiskCheck(
+                            link_id=candidate.id,
+                            level=url_risk.level,
+                            reasons=url_risk.reasons,
+                        )
+                    )
                     if skip_reason is None:
                         db.add(
                             Job(
@@ -287,7 +337,7 @@ def create_app(
                                 attempts=0,
                             )
                         )
-                        db.flush()
+                    db.flush()
                 db.commit()
                 created_link = candidate
                 break
@@ -347,7 +397,8 @@ def create_app(
         latest_title = accepted_snaps[-1].title if accepted_snaps else None
 
         confirmed_changes = _load_confirmed_changes(db, link.id)
-        notice_worthy = any(is_notice_worthy(c.kind) for c in confirmed_changes)
+        net_notice_changes = _load_net_notice_changes(db, link.id)
+        notice_worthy = bool(net_notice_changes) or any(c.notice_worthy for c in confirmed_changes)
         latest_risk = _load_latest_risk(db, link.id)
 
         if link.status == "blocked":
@@ -393,7 +444,7 @@ def create_app(
                     importance=c.importance,
                     from_fetched_at=c.from_fetched_at,
                     to_fetched_at=c.to_fetched_at,
-                    notice_worthy=is_notice_worthy(c.kind),
+                    notice_worthy=c.notice_worthy,
                 )
                 for c in confirmed_changes
             ],
@@ -595,6 +646,19 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Change not found.")
 
         change.dismissed = True
+        b_norm = " ".join((change.before_excerpt or "").split()).lower()
+        a_norm = " ".join((change.after_excerpt or "").split()).lower()
+        for nc in (
+            db.execute(select(NetChange).where(NetChange.link_id == change.link_id)).scalars().all()
+        ):
+            nc_b = " ".join((nc.before_excerpt or "").split()).lower()
+            nc_a = " ".join((nc.after_excerpt or "").split()).lower()
+            if nc.kind == change.kind and (
+                (nc_b == b_norm and nc_a == a_norm)
+                or (bool(a_norm) and nc_a == a_norm)
+                or (not a_norm and bool(b_norm) and nc_b == b_norm)
+            ):
+                nc.dismissed = True
         for rep in db.execute(select(Report).where(Report.change_id == change_id)).scalars().all():
             rep.resolved = True
         db.commit()
@@ -662,41 +726,27 @@ def create_app(
                 headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store"},
             )
 
-        # Priority 2: Net difference between first accepted snapshot and latest accepted snapshot.
-        confirmed_changes = _load_confirmed_changes(db, link.id)
-        if confirmed_changes:
-            accepted_snaps = (
-                db.execute(
-                    select(Snapshot)
-                    .where(Snapshot.link_id == link.id, Snapshot.is_candidate.is_(False))
-                    .order_by(Snapshot.fetched_at.asc(), Snapshot.id.asc())
-                )
-                .scalars()
-                .all()
+        # Priority 2: Stored worker-computed net changes (API only reads them, never classifies).
+        net_notice_changes = _load_net_notice_changes(db, link.id)
+        if net_notice_changes:
+            latest_snap = db.execute(
+                select(Snapshot)
+                .where(Snapshot.link_id == link.id, Snapshot.is_candidate.is_(False))
+                .order_by(Snapshot.fetched_at.desc(), Snapshot.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            html_body = render_change_notice_html(
+                code=link.code,
+                target_url=link.target_url,
+                title=latest_snap.title if latest_snap is not None else None,
+                changes=net_notice_changes,
+                preview_url=f"{web_base}/{link.code}+",
             )
-
-            if len(accepted_snaps) >= 2:
-                first_snap = accepted_snaps[0]
-                latest_snap = accepted_snaps[-1]
-                net_notice_changes = compute_net_notice_changes(
-                    first_paragraphs=list(first_snap.paragraphs or []),
-                    latest_paragraphs=list(latest_snap.paragraphs or []),
-                    first_fetched_at=first_snap.fetched_at,
-                    latest_fetched_at=latest_snap.fetched_at,
-                )
-                if net_notice_changes:
-                    html_body = render_change_notice_html(
-                        code=link.code,
-                        target_url=link.target_url,
-                        title=latest_snap.title,
-                        changes=net_notice_changes,
-                        preview_url=f"{web_base}/{link.code}+",
-                    )
-                    return HTMLResponse(
-                        content=html_body,
-                        status_code=status.HTTP_200_OK,
-                        headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store"},
-                    )
+            return HTMLResponse(
+                content=html_body,
+                status_code=status.HTTP_200_OK,
+                headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store"},
+            )
 
         return RedirectResponse(
             url=link.target_url,

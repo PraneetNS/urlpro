@@ -111,6 +111,43 @@ class Change(Base):
     importance: Mapped[str] = mapped_column(String(16), server_default="low", nullable=False)
     confirmed: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
     dismissed: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
+    notice_worthy: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("false"), nullable=False
+    )
+
+
+class NetChange(Base):
+    __tablename__ = "net_changes"
+    __table_args__ = (
+        CheckConstraint(
+            "importance IN ('low', 'medium', 'high')",
+            name="ck_net_changes_importance",
+        ),
+        Index("ix_net_changes_link_id", "link_id"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    link_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
+    )
+    from_snapshot: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("snapshots.id", ondelete="CASCADE"), nullable=False
+    )
+    to_snapshot: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("snapshots.id", ondelete="CASCADE"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    before_excerpt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    after_excerpt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    importance: Mapped[str] = mapped_column(String(16), server_default="low", nullable=False)
+    notice_worthy: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("false"), nullable=False
+    )
+    dismissed: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
 
 
 class RiskCheck(Base):

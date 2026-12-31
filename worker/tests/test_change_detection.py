@@ -292,3 +292,42 @@ def test_robots_txt_allow_disallow_4xx_and_5xx() -> None:
         raise FetchError("timeout")
 
     assert check_robots_txt("https://site.example/any", fetch_fn=_net_err) == "skip_round"
+
+
+@pytest.mark.parametrize(
+    "added_clause",
+    [
+        "A $15 monthly maintenance charge now applies to all accounts.",
+        "A late cancellation fee applies to bookings cancelled within 24 hours.",
+        "This promotional offer expires on 2026-09-01.",
+        "Refunds are no longer available after download.",
+        "Customers must verify their identity before requesting a payout.",
+    ],
+)
+def test_added_clauses_with_price_fee_date_negation_or_obligation_are_notice_worthy(
+    added_clause: str,
+) -> None:
+    changes = detect_changes(
+        "Terms",
+        ["Welcome to our service overview."],
+        "Terms",
+        ["Welcome to our service overview.", added_clause],
+        embed_fn=_offline_hash_embed,
+    )
+    assert len(changes) == 1
+    assert changes[0].kind == "added"
+    assert changes[0].notice_worthy is True
+    assert changes[0].importance == "high"
+
+
+def test_benign_added_clause_is_not_notice_worthy() -> None:
+    changes = detect_changes(
+        "About",
+        ["Welcome to our service overview."],
+        "About",
+        ["Welcome to our service overview.", "We love hearing feedback from our community."],
+        embed_fn=_offline_hash_embed,
+    )
+    assert len(changes) == 1
+    assert changes[0].kind == "added"
+    assert changes[0].notice_worthy is False

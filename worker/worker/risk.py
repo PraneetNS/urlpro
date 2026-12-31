@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -28,10 +29,41 @@ RECENT_DOMAIN_DAYS = 90
 LONG_REDIRECT_THRESHOLD = 4
 
 BRAND_OFFICIAL_DOMAINS: dict[str, frozenset[str]] = {
-    "google": frozenset({"google.com", "google.co.in", "google.co.uk", "youtube.com", "gmail.com"}),
-    "apple": frozenset({"apple.com", "icloud.com"}),
+    "google": frozenset(
+        {
+            "google.com",
+            "google.co.in",
+            "google.co.uk",
+            "google.fr",
+            "google.de",
+            "google.es",
+            "google.it",
+            "google.ca",
+            "google.co.jp",
+            "google.com.au",
+            "google.com.br",
+            "youtube.com",
+            "gmail.com",
+        }
+    ),
+    "apple": frozenset({"apple.com", "apple.co.uk", "apple.de", "apple.fr", "icloud.com"}),
     "microsoft": frozenset({"microsoft.com", "microsoftonline.com", "live.com", "office.com"}),
-    "amazon": frozenset({"amazon.com", "amazon.in", "amazon.co.uk", "aws.amazon.com"}),
+    "amazon": frozenset(
+        {
+            "amazon.com",
+            "amazon.in",
+            "amazon.co.uk",
+            "amazon.de",
+            "amazon.fr",
+            "amazon.es",
+            "amazon.it",
+            "amazon.ca",
+            "amazon.co.jp",
+            "amazon.com.au",
+            "amazon.com.br",
+            "aws.amazon.com",
+        }
+    ),
     "paypal": frozenset({"paypal.com"}),
     "netflix": frozenset({"netflix.com"}),
     "facebook": frozenset({"facebook.com", "meta.com"}),
@@ -100,6 +132,17 @@ def _extract_registrable_domain(hostname: str) -> str:
     return tail2
 
 
+def _non_tld_labels(hostname: str) -> list[str]:
+    host = hostname.lower().rstrip(".")
+    labels = [p for p in host.split(".") if p]
+    if len(labels) <= 1:
+        return labels
+    tail2 = ".".join(labels[-2:])
+    if tail2 in _MULTI_PART_TLDS and len(labels) >= 3:
+        return labels[:-2]
+    return labels[:-1]
+
+
 def _is_official_domain(hostname: str, official_domains: frozenset[str]) -> bool:
     host = hostname.lower().rstrip(".")
     return any(host == d or host.endswith(f".{d}") for d in official_domains)
@@ -131,13 +174,18 @@ def _decode_punycode_host(hostname: str) -> tuple[bool, str]:
 
 
 def _check_lookalike_brand(hostname: str) -> tuple[str | None, str | None]:
-    """Return (brand, reason) if hostname impersonates a known brand, else (None, None)."""
+    """Match whole domain labels or hyphen-separated words (never substrings) against brands."""
     host = hostname.lower().rstrip(".")
     _has_puny, decoded_host = _decode_punycode_host(host)
-    reg_domain = _extract_registrable_domain(decoded_host)
-    sld = reg_domain.split(".")[0] if reg_domain else ""
-    sld_skel = _skeleton(sld)
-    host_skel = _skeleton(decoded_host)
+
+    # Extract whole labels and hyphen-separated words from all non-TLD labels.
+    labels = _non_tld_labels(decoded_host)
+    tokens: list[str] = []
+    for label in labels:
+        tokens.append(label)
+        if "-" in label:
+            tokens.extend(part for part in label.split("-") if part)
+    token_skels = [_skeleton(tok) for tok in dict.fromkeys(tokens) if tok]
 
     for brand, official_domains in BRAND_OFFICIAL_DOMAINS.items():
         if _is_official_domain(host, official_domains) or _is_official_domain(
@@ -145,20 +193,20 @@ def _check_lookalike_brand(hostname: str) -> tuple[str | None, str | None]:
         ):
             return None, None
 
-        if len(brand) >= 4:
-            # Brand name embedded in a non-official domain or subdomain (e.g. paypal-login.example)
-            if (
-                brand in sld_skel
-                or f"{brand}." in host_skel
-                or f"-{brand}" in host_skel
-                or f"{brand}-" in host_skel
-            ):
-                return brand, f"Domain '{host}' appears to imitate '{brand}' on an unofficial host."
+        if len(brand) < 4:
+            continue
 
-            # Typosquatting distance on SLD skeleton (e.g. paypa1, g00gle, arnazon)
-            dist = DamerauLevenshtein.distance(sld_skel, brand)
-            max_dist = 1 if len(brand) < 7 else 2
-            if 0 < dist <= max_dist and abs(len(sld_skel) - len(brand)) <= 2:
+        # 1) Whole label or hyphen-separated word exact match (including homoglyph folding)
+        if any(skel == brand for skel in token_skels):
+            return brand, f"Domain '{host}' resembles the '{brand}' brand on an unofficial host."
+
+        # 2) Close typosquatting distance on a whole label or hyphen-separated word
+        max_dist = 1 if len(brand) < 7 else 2
+        for skel in token_skels:
+            if abs(len(skel) - len(brand)) > max_dist:
+                continue
+            dist = DamerauLevenshtein.distance(skel, brand)
+            if 0 < dist <= max_dist:
                 return brand, f"Domain '{host}' closely resembles the '{brand}' brand domain."
 
     return None, None
@@ -242,6 +290,37 @@ def lookup_domain_age_days(
     return age_days, "ok"
 
 
+def assess_url_risk(target_url: str) -> RiskAssessment:
+    """Synchronous URL-only risk rules (zero network calls)."""
+    parsed = urlsplit(target_url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    high_reasons: list[str] = []
+    caution_reasons: list[str] = []
+
+    if host:
+        if _is_ip_literal(host):
+            high_reasons.append(f"Destination uses a raw IP address ({host}) instead of a domain.")
+        else:
+            has_punycode, _decoded = _decode_punycode_host(host)
+            if has_punycode:
+                caution_reasons.append(
+                    f"Domain '{host}' uses punycode (xn--) internationalized encoding."
+                )
+            _brand, brand_reason = _check_lookalike_brand(host)
+            if brand_reason:
+                caution_reasons.append(brand_reason)
+
+    reasons = high_reasons + caution_reasons
+    if high_reasons or len(caution_reasons) >= 2:
+        level: RiskLevel = "high"
+    elif caution_reasons:
+        level = "caution"
+    else:
+        level = "low"
+        reasons = ["No automated risk signals detected at check time."]
+    return RiskAssessment(level=level, reasons=reasons, rdap_status="unknown")
+
+
 def assess_risk(
     *,
     target_url: str,
@@ -262,6 +341,9 @@ def assess_risk(
 
     high_reasons: list[str] = []
     caution_reasons: list[str] = []
+    has_brand_resemblance = False
+    has_new_domain = False
+    has_password_signal = False
 
     # Rule 1: Raw IP address
     for host in hosts_to_check:
@@ -278,13 +360,14 @@ def assess_risk(
             )
             break
 
-    # Rule 3: Look-alike brand domain
+    # Rule 3: Look-alike brand domain (resemblance alone = caution; high only with another signal)
     for host in hosts_to_check:
         if _is_ip_literal(host):
             continue
         _brand, brand_reason = _check_lookalike_brand(host)
         if brand_reason:
-            high_reasons.append(brand_reason)
+            has_brand_resemblance = True
+            caution_reasons.append(brand_reason)
             break
 
     # Rule 4: Very new domain via RDAP (failed RDAP = 'unknown', never risk)
@@ -295,11 +378,13 @@ def assess_risk(
         )
         if age_days is not None:
             if age_days < VERY_NEW_DOMAIN_DAYS:
+                has_new_domain = True
                 high_reasons.append(
                     f"Domain '{_extract_registrable_domain(final_host)}' was registered "
                     f"{age_days} days ago (very new domain)."
                 )
             elif age_days < RECENT_DOMAIN_DAYS:
+                has_new_domain = True
                 caution_reasons.append(
                     f"Domain '{_extract_registrable_domain(final_host)}' was registered "
                     f"{age_days} days ago (recently registered)."
@@ -333,17 +418,19 @@ def assess_risk(
                     break
 
             if cross_domain_action:
+                has_password_signal = True
                 high_reasons.append(
                     f"Password form submits credentials to a different domain "
                     f"('{cross_domain_action}')."
                 )
             elif not is_known_login:
+                has_password_signal = True
                 text_sample = f"{page_title or ''} {html_text[:4000]}".lower()
                 impersonated_brand: str | None = None
                 for brand, official_domains in BRAND_OFFICIAL_DOMAINS.items():
                     if (
                         len(brand) >= 4
-                        and brand in text_sample
+                        and re.search(rf"\b{re.escape(brand)}\b", text_sample)
                         and not _is_official_domain(final_host, official_domains)
                     ):
                         impersonated_brand = brand
@@ -359,7 +446,8 @@ def assess_risk(
                     )
 
     reasons = high_reasons + caution_reasons
-    if high_reasons or len(caution_reasons) >= 2:
+    escalated_brand = has_brand_resemblance and (has_new_domain or has_password_signal)
+    if high_reasons or escalated_brand or len(caution_reasons) >= 2:
         level: RiskLevel = "high"
     elif caution_reasons:
         level = "caution"

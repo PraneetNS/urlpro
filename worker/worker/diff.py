@@ -165,15 +165,35 @@ _NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FEE_RE = re.compile(
+    r"\b(?:fee|fees|surcharge|surcharges|charge|charges|tariff|tariffs|levy|levies|"
+    r"penalty|penalties)\b",
+    re.IGNORECASE,
+)
+
+NOTICE_WORTHY_KINDS: frozenset[str] = frozenset(
+    {
+        "price",
+        "percentage",
+        "duration",
+        "date",
+        "negation",
+        "obligation",
+        "availability",
+        "removed",
+    }
+)
+
 _WHITESPACE_RE = re.compile(r"\s+")
 
 
 @dataclass(frozen=True)
 class DetectedChange:
-    kind: str  # title | added | removed | edited | number | date | negation
+    kind: str  # title, added, removed, edited, price, percentage, duration, etc.
     before_excerpt: str | None
     after_excerpt: str | None
     importance: str  # low | medium | high
+    notice_worthy: bool = False
 
 
 def _clean_text(text: str) -> str:
@@ -386,6 +406,26 @@ def extract_negations(text: str) -> Counter[str]:
     return counts
 
 
+def extract_fees(text: str) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for match in _FEE_RE.finditer(text):
+        counts[match.group(0).lower()] += 1
+    return counts
+
+
+def _is_added_clause_notice_worthy(text: str) -> bool:
+    return bool(
+        extract_currency_amounts(text)
+        or extract_fees(text)
+        or extract_percentages(text)
+        or extract_durations_and_limits(text)
+        or extract_dates(text)
+        or extract_negations(text)
+        or extract_obligations(text)
+        or extract_availability(text)
+    )
+
+
 def _classify_edit(
     before: str,
     after: str,
@@ -447,16 +487,12 @@ def _classify_edit(
         before_excerpt=before_ex,
         after_excerpt=after_ex,
         importance=importance,
+        notice_worthy=kind in NOTICE_WORTHY_KINDS,
     )
 
 
 def _importance_for_added_or_removed(text: str) -> str:
-    if (
-        extract_currency_amounts(text)
-        or extract_dates(text)
-        or extract_negations(text)
-        or len(text) >= 40
-    ):
+    if _is_added_clause_notice_worthy(text) or len(text) >= 40:
         return "high"
     return "medium"
 
@@ -519,11 +555,19 @@ def detect_changes(
 
     # Step 3a: compare titles.
     if norm_old_title != norm_new_title:
-        title_critical = (
+        title_notice = (
             extract_currency_amounts(norm_old_title) != extract_currency_amounts(norm_new_title)
-            or extract_numbers(norm_old_title) != extract_numbers(norm_new_title)
+            or extract_fees(norm_old_title) != extract_fees(norm_new_title)
+            or extract_percentages(norm_old_title) != extract_percentages(norm_new_title)
+            or extract_durations_and_limits(norm_old_title)
+            != extract_durations_and_limits(norm_new_title)
             or extract_dates(norm_old_title) != extract_dates(norm_new_title)
             or extract_negations(norm_old_title) != extract_negations(norm_new_title)
+            or extract_obligations(norm_old_title) != extract_obligations(norm_new_title)
+            or extract_availability(norm_old_title) != extract_availability(norm_new_title)
+        )
+        title_critical = title_notice or (
+            extract_numbers(norm_old_title) != extract_numbers(norm_new_title)
         )
         changes.append(
             DetectedChange(
@@ -531,6 +575,7 @@ def detect_changes(
                 before_excerpt=_truncate_excerpt(norm_old_title or None),
                 after_excerpt=_truncate_excerpt(norm_new_title or None),
                 importance="high" if title_critical else "medium",
+                notice_worthy=title_notice,
             )
         )
 
@@ -586,16 +631,19 @@ def detect_changes(
                 before_excerpt=_truncate_excerpt(removed),
                 after_excerpt=None,
                 importance=_importance_for_added_or_removed(removed),
+                notice_worthy=True,
             )
         )
 
     for added in final_added:
+        added_notice = _is_added_clause_notice_worthy(added)
         changes.append(
             DetectedChange(
                 kind="added",
                 before_excerpt=None,
                 after_excerpt=_truncate_excerpt(added),
-                importance=_importance_for_added_or_removed(added),
+                importance="high" if added_notice else _importance_for_added_or_removed(added),
+                notice_worthy=added_notice,
             )
         )
 

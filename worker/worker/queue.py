@@ -446,6 +446,139 @@ def _fetch_and_extract(
     return fetch_result, extracted, clean_paragraphs
 
 
+def _recompute_net_changes_in_tx(
+    conn: Connection,
+    *,
+    link_id: int,
+    embed_fn: EmbedFn,
+) -> None:
+    """Compute net diff (first accepted -> latest accepted) with the single classifier."""
+    first_snap = (
+        conn.execute(
+            text(
+                """
+                SELECT id, title, paragraphs
+                FROM snapshots
+                WHERE link_id = :link_id AND is_candidate = FALSE
+                ORDER BY fetched_at ASC, id ASC
+                LIMIT 1
+                """
+            ),
+            {"link_id": link_id},
+        )
+        .mappings()
+        .first()
+    )
+    latest_snap = (
+        conn.execute(
+            text(
+                """
+                SELECT id, title, paragraphs
+                FROM snapshots
+                WHERE link_id = :link_id AND is_candidate = FALSE
+                ORDER BY fetched_at DESC, id DESC
+                LIMIT 1
+                """
+            ),
+            {"link_id": link_id},
+        )
+        .mappings()
+        .first()
+    )
+
+    # Preserve all dismissed change fingerprints so dismissed changes never reappear.
+    dismissed_rows = (
+        conn.execute(
+            text(
+                """
+                SELECT kind, before_excerpt, after_excerpt
+                FROM changes
+                WHERE link_id = :link_id AND dismissed = TRUE
+                UNION
+                SELECT kind, before_excerpt, after_excerpt
+                FROM net_changes
+                WHERE link_id = :link_id AND dismissed = TRUE
+                """
+            ),
+            {"link_id": link_id},
+        )
+        .mappings()
+        .all()
+    )
+    dismissed_exact: set[tuple[str, str, str]] = set()
+    dismissed_after: set[tuple[str, str]] = set()
+    dismissed_before_only: set[tuple[str, str]] = set()
+    for row in dismissed_rows:
+        kind = str(row["kind"])
+        b_norm = " ".join(str(row["before_excerpt"] or "").split()).lower()
+        a_norm = " ".join(str(row["after_excerpt"] or "").split()).lower()
+        dismissed_exact.add((kind, b_norm, a_norm))
+        if a_norm:
+            dismissed_after.add((kind, a_norm))
+        elif b_norm:
+            dismissed_before_only.add((kind, b_norm))
+
+    conn.execute(text("DELETE FROM net_changes WHERE link_id = :link_id"), {"link_id": link_id})
+
+    if first_snap is None or latest_snap is None or first_snap["id"] == latest_snap["id"]:
+        return
+
+    net_detected = detect_changes(
+        first_snap["title"],
+        list(first_snap["paragraphs"] or []),
+        latest_snap["title"],
+        list(latest_snap["paragraphs"] or []),
+        embed_fn=embed_fn,
+    )
+    for change in net_detected:
+        b_norm = " ".join((change.before_excerpt or "").split()).lower()
+        a_norm = " ".join((change.after_excerpt or "").split()).lower()
+        was_dismissed = (
+            (change.kind, b_norm, a_norm) in dismissed_exact
+            or (bool(a_norm) and (change.kind, a_norm) in dismissed_after)
+            or (not a_norm and bool(b_norm) and (change.kind, b_norm) in dismissed_before_only)
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO net_changes (
+                    link_id,
+                    from_snapshot,
+                    to_snapshot,
+                    kind,
+                    before_excerpt,
+                    after_excerpt,
+                    importance,
+                    notice_worthy,
+                    dismissed
+                )
+                VALUES (
+                    :link_id,
+                    :from_snapshot,
+                    :to_snapshot,
+                    :kind,
+                    :before_excerpt,
+                    :after_excerpt,
+                    :importance,
+                    :notice_worthy,
+                    :dismissed
+                )
+                """
+            ),
+            {
+                "link_id": link_id,
+                "from_snapshot": first_snap["id"],
+                "to_snapshot": latest_snap["id"],
+                "kind": change.kind,
+                "before_excerpt": change.before_excerpt,
+                "after_excerpt": change.after_excerpt,
+                "importance": change.importance,
+                "notice_worthy": change.notice_worthy,
+                "dismissed": was_dismissed,
+            },
+        )
+
+
 def _process_recheck_job(
     engine: Engine,
     job: ClaimedJob,
@@ -454,6 +587,7 @@ def _process_recheck_job(
     extract_fn: Callable[[str, str], ExtractedPage],
     robots_fn: Callable[[str], RobotsDecision],
     embed_fn: EmbedFn,
+    risk_assessor: Callable[..., RiskAssessment],
     now: datetime,
 ) -> str:
     created_at = job.link_created_at or now
@@ -484,11 +618,26 @@ def _process_recheck_job(
     except Exception as exc:
         return _record_scheduled_failure(engine, job, now=now, error=str(exc))
 
-    if not clean_paragraphs:
-        return _record_scheduled_failure(engine, job, now=now, error=EMPTY_PAGE_SKIP_REASON)
-
     clean_final_url = strip_nul(fetch_result.final_url)
     clean_title = strip_nul(extracted.title) if extracted.title is not None else None
+    risk_assessment = risk_assessor(
+        target_url=job.target_url,
+        final_url=clean_final_url,
+        redirect_count=fetch_result.redirect_count,
+        html_text=fetch_result.text if "html" in fetch_result.content_type else None,
+        page_title=clean_title,
+        now=now,
+    )
+
+    if not clean_paragraphs:
+        with engine.begin() as conn:
+            _insert_risk_check_in_tx(
+                conn,
+                link_id=job.link_id,
+                assessment=risk_assessment,
+                checked_at=now,
+            )
+        return _record_scheduled_failure(engine, job, now=now, error=EMPTY_PAGE_SKIP_REASON)
 
     with engine.begin() as conn:
         baseline = (
@@ -510,6 +659,13 @@ def _process_recheck_job(
 
         if not _complete_claimed_job_in_tx(conn, job):
             return "lost_claim"
+
+        _insert_risk_check_in_tx(
+            conn,
+            link_id=job.link_id,
+            assessment=risk_assessment,
+            checked_at=now,
+        )
 
         conn.execute(
             text(
@@ -583,7 +739,8 @@ def _process_recheck_job(
                         before_excerpt,
                         after_excerpt,
                         importance,
-                        confirmed
+                        confirmed,
+                        notice_worthy
                     )
                     VALUES (
                         :link_id,
@@ -593,7 +750,8 @@ def _process_recheck_job(
                         :before_excerpt,
                         :after_excerpt,
                         :importance,
-                        FALSE
+                        FALSE,
+                        :notice_worthy
                     )
                     """
                 ),
@@ -605,6 +763,7 @@ def _process_recheck_job(
                     "before_excerpt": change.before_excerpt,
                     "after_excerpt": change.after_excerpt,
                     "importance": change.importance,
+                    "notice_worthy": change.notice_worthy,
                 },
             )
 
@@ -625,6 +784,7 @@ def _process_confirm_change_job(
     extract_fn: Callable[[str, str], ExtractedPage],
     robots_fn: Callable[[str], RobotsDecision],
     embed_fn: EmbedFn,
+    risk_assessor: Callable[..., RiskAssessment],
     now: datetime,
 ) -> str:
     created_at = job.link_created_at or now
@@ -710,7 +870,25 @@ def _process_confirm_change_job(
             engine, job, now=now, error=str(exc), retry_job_type="confirm_change"
         )
 
+    clean_final_url = strip_nul(fetch_result.final_url)
+    clean_title = strip_nul(extracted.title) if extracted.title is not None else None
+    risk_assessment = risk_assessor(
+        target_url=job.target_url,
+        final_url=clean_final_url,
+        redirect_count=fetch_result.redirect_count,
+        html_text=fetch_result.text if "html" in fetch_result.content_type else None,
+        page_title=clean_title,
+        now=now,
+    )
+
     if not clean_paragraphs:
+        with engine.begin() as conn:
+            _insert_risk_check_in_tx(
+                conn,
+                link_id=job.link_id,
+                assessment=risk_assessment,
+                checked_at=now,
+            )
         return _record_scheduled_failure(
             engine,
             job,
@@ -718,9 +896,6 @@ def _process_confirm_change_job(
             error=EMPTY_PAGE_SKIP_REASON,
             retry_job_type="confirm_change",
         )
-
-    clean_final_url = strip_nul(fetch_result.final_url)
-    clean_title = strip_nul(extracted.title) if extracted.title is not None else None
 
     base_title = pending_rows[0]["base_title"]
     base_paragraphs = list(pending_rows[0]["base_paragraphs"] or [])
@@ -751,6 +926,13 @@ def _process_confirm_change_job(
     with engine.begin() as conn:
         if not _complete_claimed_job_in_tx(conn, job):
             return "lost_claim"
+
+        _insert_risk_check_in_tx(
+            conn,
+            link_id=job.link_id,
+            assessment=risk_assessment,
+            checked_at=now,
+        )
 
         conn.execute(
             text(
@@ -798,6 +980,9 @@ def _process_confirm_change_job(
                 text("DELETE FROM snapshots WHERE id = :cand_id AND is_candidate = TRUE"),
                 {"cand_id": cand_id},
             )
+
+        if confirmed_ids:
+            _recompute_net_changes_in_tx(conn, link_id=job.link_id, embed_fn=embed_fn)
 
         _schedule_job_in_tx(
             conn,
@@ -853,6 +1038,12 @@ def process_job(
         if job.snapshot_skip_reason is not None or job.link_status != "active":
             return "skipped" if complete_job(engine, job) else "lost_claim"
 
+        target_sensitive = detect_sensitive_url_reason(job.target_url)
+        if target_sensitive is not None:
+            return _skip_link_and_complete(engine, job, target_sensitive)
+
+        risk_assessor = risk_fn or assess_risk
+
         if job.type == "recheck":
             return _process_recheck_job(
                 engine,
@@ -861,6 +1052,7 @@ def process_job(
                 extract_fn=extract_fn,
                 robots_fn=effective_robots_fn,
                 embed_fn=embed_fn,
+                risk_assessor=risk_assessor,
                 now=current_time,
             )
 
@@ -872,6 +1064,7 @@ def process_job(
                 extract_fn=extract_fn,
                 robots_fn=effective_robots_fn,
                 embed_fn=embed_fn,
+                risk_assessor=risk_assessor,
                 now=current_time,
             )
 
@@ -879,14 +1072,11 @@ def process_job(
         fetch_result, extracted, clean_paragraphs = _fetch_and_extract(
             job.target_url, fetch_fn=fetch_fn, extract_fn=extract_fn
         )
-        if not clean_paragraphs:
-            return _skip_link_and_complete(engine, job, EMPTY_PAGE_SKIP_REASON)
 
         clean_final_url = strip_nul(fetch_result.final_url)
         clean_title = strip_nul(extracted.title) if extracted.title is not None else None
         created_at = job.link_created_at or current_time
 
-        risk_assessor = risk_fn or assess_risk
         risk_assessment = risk_assessor(
             target_url=job.target_url,
             final_url=clean_final_url,
@@ -895,6 +1085,22 @@ def process_job(
             page_title=clean_title,
             now=current_time,
         )
+
+        if not clean_paragraphs:
+            with engine.begin() as conn:
+                if not _complete_claimed_job_in_tx(conn, job):
+                    return "lost_claim"
+                conn.execute(
+                    text("UPDATE links SET snapshot_skip_reason = :reason WHERE id = :link_id"),
+                    {"reason": EMPTY_PAGE_SKIP_REASON, "link_id": job.link_id},
+                )
+                _insert_risk_check_in_tx(
+                    conn,
+                    link_id=job.link_id,
+                    assessment=risk_assessment,
+                    checked_at=current_time,
+                )
+            return "skipped"
 
         with engine.begin() as conn:
             if not _complete_claimed_job_in_tx(conn, job):

@@ -47,10 +47,17 @@ def _assert_never_says_safe(level: str, reasons: list[str]) -> None:
     ],
 )
 def test_lookalike_brand_domains_positive(phishing_url: str) -> None:
-    res = assess_risk(target_url=phishing_url, rdap_fetch_fn=_rdap_fail)
-    assert res.level == "high"
+    now = datetime(2026, 12, 31, tzinfo=UTC)
+    # Resemblance alone is 'caution'.
+    res = assess_risk(target_url=phishing_url, rdap_fetch_fn=_rdap_fail, now=now)
+    assert res.level == "caution"
     assert res.reasons
     _assert_never_says_safe(res.level, res.reasons)
+
+    # Resemblance + another signal (e.g. very new domain or password field) is 'high'.
+    res_high = assess_risk(target_url=phishing_url, rdap_fetch_fn=_rdap_ok(5, now), now=now)
+    assert res_high.level == "high"
+    _assert_never_says_safe(res_high.level, res_high.reasons)
 
 
 @pytest.mark.parametrize(
@@ -224,3 +231,49 @@ def test_password_fields_phishing_vs_well_known_legitimate_login_pages() -> None
     )
     assert cross_res.level == "high"
     assert any("different domain" in r.lower() for r in cross_res.reasons)
+
+
+@pytest.mark.parametrize(
+    "benign_url",
+    [
+        "https://apply.com/jobs",
+        "https://pineapple.com/store",
+        "https://snapple.com/drinks",
+        "https://applebees.com/menu",
+        "https://amazon.de/dp/B0001",
+        "https://google.fr/search?q=test",
+    ],
+)
+def test_brand_false_positives_are_never_high(benign_url: str) -> None:
+    now = datetime(2026, 12, 31, tzinfo=UTC)
+    res = assess_risk(target_url=benign_url, rdap_fetch_fn=_rdap_ok(1000, now), now=now)
+    assert res.level != "high", f"{benign_url} should not be high: {res.reasons}"
+    _assert_never_says_safe(res.level, res.reasons)
+
+
+def test_brand_resemblance_alone_is_caution_and_escalates_only_with_second_signal() -> None:
+    now = datetime(2026, 12, 31, tzinfo=UTC)
+    # Resemblance alone -> caution, NOT high.
+    alone = assess_risk(
+        target_url="https://paypa1.com/account",
+        rdap_fetch_fn=_rdap_ok(1000, now),
+        now=now,
+    )
+    assert alone.level == "caution"
+
+    # Resemblance + very new domain -> high.
+    with_new = assess_risk(
+        target_url="https://paypa1.com/account",
+        rdap_fetch_fn=_rdap_ok(5, now),
+        now=now,
+    )
+    assert with_new.level == "high"
+
+    # Resemblance + password field -> high.
+    with_pw = assess_risk(
+        target_url="https://paypa1.com/account",
+        html_text='<html><body><form><input type="password"></form></body></html>',
+        rdap_fetch_fn=_rdap_ok(1000, now),
+        now=now,
+    )
+    assert with_pw.level == "high"

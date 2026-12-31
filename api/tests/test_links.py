@@ -12,7 +12,7 @@ from sqlalchemy.pool import StaticPool
 from app.config import Settings
 from app.db import get_db
 from app.main import create_app
-from app.models import Change, Job, Link, Report, RiskCheck, Snapshot
+from app.models import Change, Job, Link, NetChange, Report, RiskCheck, Snapshot
 from app.rate_limit import InMemoryRateLimiter, get_client_ip
 from app.security import CODE_ALPHABET, CODE_LENGTH, generate_code, hash_owner_token
 
@@ -32,6 +32,7 @@ def _make_test_client(
         Link.__table__,
         Snapshot.__table__,
         Change.__table__,
+        NetChange.__table__,
         RiskCheck.__table__,
         Report.__table__,
         Job.__table__,
@@ -376,3 +377,40 @@ def test_sensitive_url_warns_records_reason_and_skips_snapshot_job(sensitive_url
         assert link.snapshot_skip_reason is not None
         jobs = db.execute(select(Job).where(Job.link_id == link.id)).scalars().all()
         assert jobs == []
+
+
+def test_create_runs_url_only_risk_rules_synchronously_for_every_link_including_tokens() -> None:
+    client, session_factory = _make_test_client()
+
+    # 1) Raw IP -> immediately high risk before worker ever runs, and /{code} shows warning!
+    ip_resp = client.post("/api/links", json={"url": "http://93.184.216.34/login"})
+    assert ip_resp.status_code == 201
+    ip_code = ip_resp.json()["code"]
+    preview_ip = client.get(f"/api/links/{ip_code}").json()
+    assert preview_ip["risk"] is not None
+    assert preview_ip["risk"]["level"] == "high"
+    warn = client.get(f"/{ip_code}", follow_redirects=False)
+    assert warn.status_code == 200
+    assert "RISK LEVEL: HIGH" in warn.text
+
+    # 2) Token URL with look-alike brand -> gets synchronous URL-only risk check, NO job queued!
+    tok_resp = client.post(
+        "/api/links",
+        json={"url": "https://paypa1.com/signin?access_token=secret123"},
+    )
+    assert tok_resp.status_code == 201
+    tok_code = tok_resp.json()["code"]
+    preview_tok = client.get(f"/api/links/{tok_code}").json()
+    assert preview_tok["risk"] is not None
+    assert preview_tok["risk"]["level"] == "caution"
+    with session_factory() as db:
+        link = db.execute(select(Link).where(Link.code == tok_code)).scalar_one()
+        assert db.execute(select(Job).where(Job.link_id == link.id)).scalars().all() == []
+
+    # 3) Normal URL -> low risk stored immediately.
+    ok_resp = client.post("/api/links", json={"url": "https://pineapple.com/store"})
+    assert ok_resp.status_code == 201
+    ok_code = ok_resp.json()["code"]
+    preview_ok = client.get(f"/api/links/{ok_code}").json()
+    assert preview_ok["risk"] is not None
+    assert preview_ok["risk"]["level"] == "low"

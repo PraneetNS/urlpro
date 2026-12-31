@@ -14,7 +14,7 @@ from sqlalchemy.pool import StaticPool
 from app.config import Settings
 from app.db import get_db
 from app.main import create_app
-from app.models import Change, Job, Link, Report, RiskCheck, Snapshot
+from app.models import Change, Job, Link, NetChange, Report, RiskCheck, Snapshot
 from app.security import hash_owner_token
 
 
@@ -28,6 +28,7 @@ def _make_client(*, admin_token: str = "") -> tuple[TestClient, sessionmaker[Ses
         Link.__table__,
         Snapshot.__table__,
         Change.__table__,
+        NetChange.__table__,
         RiskCheck.__table__,
         Report.__table__,
         Job.__table__,
@@ -112,6 +113,7 @@ def _seed_change(
     importance: str = "high",
     confirmed: bool = True,
     dismissed: bool = False,
+    notice_worthy: bool = True,
 ) -> int:
     with sf() as db:
         change = Change(
@@ -124,10 +126,41 @@ def _seed_change(
             importance=importance,
             confirmed=confirmed,
             dismissed=dismissed,
+            notice_worthy=notice_worthy,
         )
         db.add(change)
         db.commit()
         return change.id
+
+
+def _seed_net_change(
+    sf: sessionmaker[Session],
+    *,
+    link_id: int,
+    from_snapshot: int,
+    to_snapshot: int,
+    kind: str,
+    before_excerpt: str | None = "Price: ₹49,999",
+    after_excerpt: str | None = "Price: ₹59,999",
+    importance: str = "high",
+    notice_worthy: bool = True,
+    dismissed: bool = False,
+) -> int:
+    with sf() as db:
+        nc = NetChange(
+            link_id=link_id,
+            from_snapshot=from_snapshot,
+            to_snapshot=to_snapshot,
+            kind=kind,
+            before_excerpt=before_excerpt,
+            after_excerpt=after_excerpt,
+            importance=importance,
+            notice_worthy=notice_worthy,
+            dismissed=dismissed,
+        )
+        db.add(nc)
+        db.commit()
+        return nc.id
 
 
 def _seed_risk(
@@ -199,6 +232,7 @@ def test_preview_api_covers_all_six_states_and_keeps_snapshot_text_private() -> 
         ("obligation", ["Company shall notify users."], ["Company may notify users."]),
         ("availability", ["Status: In stock now."], ["Status: Out of stock now."]),
         ("removed", ["Clause one.", "Liability indemnity clause."], ["Clause one."]),
+        ("added", ["Terms"], ["Terms", "A $15 monthly fee now applies."]),
     ],
 )
 def test_interstitial_shown_for_all_notice_worthy_change_kinds(
@@ -214,7 +248,23 @@ def test_interstitial_shown_for_all_notice_worthy_change_kinds(
         sf, link_id=lid, paragraphs=after_p, fetched_at=datetime(2026, 12, 31, 10, 0, tzinfo=UTC)
     )
     _seed_change(
-        sf, link_id=lid, from_snapshot=s1, to_snapshot=s2, kind=notice_kind, confirmed=True
+        sf,
+        link_id=lid,
+        from_snapshot=s1,
+        to_snapshot=s2,
+        kind=notice_kind,
+        confirmed=True,
+        notice_worthy=True,
+    )
+    _seed_net_change(
+        sf,
+        link_id=lid,
+        from_snapshot=s1,
+        to_snapshot=s2,
+        kind=notice_kind,
+        before_excerpt=None if notice_kind == "added" else before_p[-1],
+        after_excerpt=None if notice_kind == "removed" else after_p[-1],
+        notice_worthy=True,
     )
 
     resp = client.get(f"/{code}", follow_redirects=False)
@@ -255,6 +305,18 @@ def test_non_notice_changes_redirect_directly_without_interstitial(
         after_excerpt=after_p[0],
         importance="medium",
         confirmed=True,
+        notice_worthy=False,
+    )
+    _seed_net_change(
+        sf,
+        link_id=lid,
+        from_snapshot=s1,
+        to_snapshot=s2,
+        kind=non_notice_kind,
+        before_excerpt=before_p[0],
+        after_excerpt=after_p[0],
+        importance="medium",
+        notice_worthy=False,
     )
 
     redir = client.get(f"/{code}", follow_redirects=False)
@@ -349,6 +411,17 @@ def test_net_diff_interstitial_a_b_a_shows_no_interstitial_and_a_b_c_shows_a_to_
         kind="price",
         before_excerpt="Laptop costs ₹59,999.",
         after_excerpt="Laptop costs ₹69,999.",
+    )
+    # Worker stored net_changes for A -> C; API reads stored net_changes only.
+    _seed_net_change(
+        sf,
+        link_id=lid_abc,
+        from_snapshot=sa,
+        to_snapshot=sc,
+        kind="price",
+        before_excerpt="Laptop costs ₹49,999.",
+        after_excerpt="Laptop costs ₹69,999.",
+        notice_worthy=True,
     )
 
     resp_abc = client.get("/netabc1", follow_redirects=False)
@@ -455,6 +528,16 @@ def test_interstitial_escapes_hostile_html_in_title_and_excerpts() -> None:
         after_excerpt="<script>steal()</script> ₹200",
         confirmed=True,
     )
+    _seed_net_change(
+        sf,
+        link_id=lid,
+        from_snapshot=s1,
+        to_snapshot=s2,
+        kind="price",
+        before_excerpt='<img src=x onerror="alert(1)"> ₹100',
+        after_excerpt="<script>steal()</script> ₹200",
+        notice_worthy=True,
+    )
 
     resp = client.get("/xss0001", follow_redirects=False)
     assert resp.status_code == 200
@@ -491,7 +574,25 @@ def test_admin_routes_refuse_unauthenticated_and_support_dismiss_and_block() -> 
         fetched_at=datetime(2026, 12, 31, 8, 0, tzinfo=UTC),
     )
     cid = _seed_change(
-        sf, link_id=lid, from_snapshot=s1, to_snapshot=s2, kind="price", confirmed=True
+        sf,
+        link_id=lid,
+        from_snapshot=s1,
+        to_snapshot=s2,
+        kind="price",
+        before_excerpt="Fee ₹100",
+        after_excerpt="Fee ₹200",
+        confirmed=True,
+        notice_worthy=True,
+    )
+    _seed_net_change(
+        sf,
+        link_id=lid,
+        from_snapshot=s1,
+        to_snapshot=s2,
+        kind="price",
+        before_excerpt="Fee ₹100",
+        after_excerpt="Fee ₹200",
+        notice_worthy=True,
     )
     rep_resp = client.post(
         "/api/links/adm0001/report",
@@ -522,3 +623,10 @@ def test_admin_routes_refuse_unauthenticated_and_support_dismiss_and_block() -> 
     with sf() as db:
         row = db.execute(select(Link).where(Link.code == "adm0001")).scalar_one()
         assert row.status == "blocked"
+
+
+def test_api_has_no_duplicate_change_classifier() -> None:
+    import app.notice as notice_mod
+
+    assert not hasattr(notice_mod, "compute_net_notice_changes")
+    assert not hasattr(notice_mod, "_classify_net_pair")

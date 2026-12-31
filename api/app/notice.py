@@ -1,28 +1,14 @@
-"""Change notice rules, net-diff calculation, 200-char excerpts, and safe HTML renderers."""
+"""200-char public excerpt capping and safe HTML renderers for change notices and risk warnings."""
 
 from __future__ import annotations
 
 import difflib
 import html
 import re
-from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 MAX_EXCERPT_CHARS = 200
-
-NOTICE_WORTHY_KINDS: frozenset[str] = frozenset(
-    {
-        "price",
-        "percentage",
-        "duration",
-        "date",
-        "negation",
-        "obligation",
-        "availability",
-        "removed",
-    }
-)
 
 KIND_LABELS: dict[str, str] = {
     "price": "Price change",
@@ -36,53 +22,10 @@ KIND_LABELS: dict[str, str] = {
     "number": "Number change",
     "title": "Title edit",
     "edited": "Text edit",
-    "added": "Added text",
+    "added": "Added clause",
 }
 
 _WHITESPACE_RE = re.compile(r"\s+")
-_CURRENCY_RE = re.compile(
-    r"(?:₹|Rs\.?|INR|\$|USD|€|EUR|£|GBP|¥|JPY)\s*\d{1,3}(?:,\d{2,3})*(?:\.\d+)?"
-    r"|\d{1,3}(?:,\d{2,3})*(?:\.\d+)?\s*(?:INR|USD|EUR|GBP|JPY)\b",
-    re.IGNORECASE,
-)
-_PERCENTAGE_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:%|percent\b)", re.IGNORECASE)
-_DURATION_LIMIT_RE = re.compile(
-    r"\b(?:\d[\d,]*(?:\.\d+)?|zero|one|two|three|four|five|six|seven|eight|nine|ten|"
-    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
-    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)\s+"
-    r"(?:sec(?:ond)?s?|min(?:ute)?s?|hrs?|hours?|days?|weeks?|months?|years?|"
-    r"gb|tb|mb|kb|seats?|users?|devices?|accounts?|projects?|requests?|calls?|"
-    r"times?|tries|attempts?|km|miles?|gbps|mbps)\b",
-    re.IGNORECASE,
-)
-_MONTHS = (
-    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
-    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
-)
-_DATE_RE = re.compile(
-    rf"\b\d{{4}}-\d{{2}}-\d{{2}}\b"
-    rf"|\b\d{{1,2}}[/.]\d{{1,2}}[/.]\d{{2,4}}\b"
-    rf"|\b(?:{_MONTHS})\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s+\d{{4}})?\b"
-    rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:{_MONTHS})(?:,?\s+\d{{4}})?\b"
-    rf"|\bQ[1-4]\s+\d{{4}}\b",
-    re.IGNORECASE,
-)
-_AVAILABILITY_RE = re.compile(
-    r"\b(?:in\s+stock|out\s+of\s+stock|sold\s+out|currently\s+unavailable|"
-    r"temporarily\s+out\s+of\s+stock|back\s+in\s+stock|no\s+longer\s+available|"
-    r"available\s+now|pre-?order|discontinued)\b",
-    re.IGNORECASE,
-)
-_NEGATION_RE = re.compile(
-    r"\b(?:not|no|never|none|neither|nor|cannot|can't|won't|don't|doesn't|didn't|"
-    r"isn't|aren't|wasn't|weren't|without|except|unless|no\s+longer|prohibited|"
-    r"forbidden|excluded|discontinued|non-refundable|nonrefundable)\b|नहीं",
-    re.IGNORECASE,
-)
-_OBLIGATION_RE = re.compile(
-    r"\b(?:must|shall|will|may|should|required|mandatory|optional|obligated|entitled)\b",
-    re.IGNORECASE,
-)
 
 
 @dataclass(frozen=True)
@@ -94,10 +37,7 @@ class NoticeChangeItem:
     importance: str
     from_fetched_at: datetime | None
     to_fetched_at: datetime | None
-
-
-def is_notice_worthy(kind: str) -> bool:
-    return kind in NOTICE_WORTHY_KINDS
+    notice_worthy: bool = False
 
 
 def _clean(text: str) -> str:
@@ -186,112 +126,6 @@ def cap_excerpt_pair(
         _slice_around_span(clean_b, b_start, max(b_start + 1, b_end), max_chars),
         _slice_around_span(clean_a, a_start, max(a_start + 1, a_end), max_chars),
     )
-
-
-def _classify_net_pair(before: str, after: str) -> str | None:
-    def _matches(pattern: re.Pattern[str], txt: str) -> Counter[str]:
-        return Counter(_clean(m.group(0)).lower() for m in pattern.finditer(txt))
-
-    if _matches(_CURRENCY_RE, before) != _matches(_CURRENCY_RE, after):
-        return "price"
-    if _matches(_PERCENTAGE_RE, before) != _matches(_PERCENTAGE_RE, after):
-        return "percentage"
-    if _matches(_DURATION_LIMIT_RE, before) != _matches(_DURATION_LIMIT_RE, after):
-        return "duration"
-    if _matches(_DATE_RE, before) != _matches(_DATE_RE, after):
-        return "date"
-    if _matches(_AVAILABILITY_RE, before) != _matches(_AVAILABILITY_RE, after):
-        return "availability"
-    if _matches(_NEGATION_RE, before) != _matches(_NEGATION_RE, after):
-        return "negation"
-    if _matches(_OBLIGATION_RE, before) != _matches(_OBLIGATION_RE, after):
-        return "obligation"
-    return None
-
-
-def compute_net_notice_changes(
-    *,
-    first_paragraphs: list[str],
-    latest_paragraphs: list[str],
-    first_fetched_at: datetime | None,
-    latest_fetched_at: datetime | None,
-) -> list[NoticeChangeItem]:
-    """Compute net notice-worthy differences between first accepted and latest accepted snapshot."""
-    norm_first = [_clean(p) for p in first_paragraphs if _clean(p)]
-    norm_latest = [_clean(p) for p in latest_paragraphs if _clean(p)]
-    if norm_first == norm_latest:
-        return []
-
-    matcher = difflib.SequenceMatcher(None, norm_first, norm_latest, autojunk=False)
-    items: list[NoticeChangeItem] = []
-    synthetic_id = 1
-
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag == "equal":
-            continue
-        if tag == "delete":
-            for removed in norm_first[i1:i2]:
-                b_ex, _ = cap_excerpt_pair(removed, None)
-                items.append(
-                    NoticeChangeItem(
-                        id=synthetic_id,
-                        kind="removed",
-                        before_excerpt=b_ex,
-                        after_excerpt=None,
-                        importance="high",
-                        from_fetched_at=first_fetched_at,
-                        to_fetched_at=latest_fetched_at,
-                    )
-                )
-                synthetic_id += 1
-        elif tag == "replace":
-            old_block = norm_first[i1:i2]
-            new_block = norm_latest[j1:j2]
-            paired_new: set[int] = set()
-            for old_p in old_block:
-                best_idx = -1
-                best_ratio = 0.0
-                for idx, new_p in enumerate(new_block):
-                    if idx in paired_new:
-                        continue
-                    ratio = difflib.SequenceMatcher(None, old_p, new_p).ratio()
-                    if ratio > best_ratio:
-                        best_ratio = ratio
-                        best_idx = idx
-                if best_idx != -1 and best_ratio >= 0.45:
-                    paired_new.add(best_idx)
-                    new_p = new_block[best_idx]
-                    kind = _classify_net_pair(old_p, new_p)
-                    if kind is not None:
-                        b_ex, a_ex = cap_excerpt_pair(old_p, new_p)
-                        items.append(
-                            NoticeChangeItem(
-                                id=synthetic_id,
-                                kind=kind,
-                                before_excerpt=b_ex,
-                                after_excerpt=a_ex,
-                                importance="high",
-                                from_fetched_at=first_fetched_at,
-                                to_fetched_at=latest_fetched_at,
-                            )
-                        )
-                        synthetic_id += 1
-                else:
-                    b_ex, _ = cap_excerpt_pair(old_p, None)
-                    items.append(
-                        NoticeChangeItem(
-                            id=synthetic_id,
-                            kind="removed",
-                            before_excerpt=b_ex,
-                            after_excerpt=None,
-                            importance="high",
-                            from_fetched_at=first_fetched_at,
-                            to_fetched_at=latest_fetched_at,
-                        )
-                    )
-                    synthetic_id += 1
-
-    return items
 
 
 def format_utc_timestamp(dt: datetime | None) -> str:

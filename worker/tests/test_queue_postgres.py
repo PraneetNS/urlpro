@@ -23,6 +23,11 @@ def _offline_risk(**kwargs) -> RiskAssessment:
     return assess_risk(**kwargs, rdap_fetch_fn=_offline_rdap)
 
 
+@pytest.fixture(autouse=True)
+def _force_offline_rdap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("worker.queue.assess_risk", _offline_risk)
+
+
 @pytest.fixture
 def pg_engine() -> Engine:
     db_url = os.environ.get("DATABASE_URL")
@@ -828,3 +833,314 @@ def test_transient_a_b_a_discards_candidate_and_failed_confirm_retries_then_conf
     assert final_changes[0]["confirmed"] is True
     # Only accepted snapshots (A and confirmed B) remain; no leftover candidate snapshots.
     assert final_snaps == [False, False]
+
+
+def test_worker_computes_net_changes_with_titles_noise_filters_and_never_reopens_dismissed(
+    pg_engine: Engine,
+) -> None:
+    t0 = datetime(2026, 4, 1, 0, 0, tzinfo=UTC)
+    link_id, _ = _insert_link_and_job(pg_engine, code="netwk01", run_at=t0)
+    with pg_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE links SET created_at = :t0 WHERE id = :id"),
+            {"t0": t0, "id": link_id},
+        )
+
+    html_a = (
+        "<html><head><title>Plan ₹1,000</title></head>"
+        "<body><article><p>Updated 2 minutes ago</p>"
+        "<p>Base plan costs ₹1,000 per month.</p></article></body></html>"
+    )
+    html_b = (
+        "<html><head><title>Plan ₹1,500</title></head>"
+        "<body><article><p>Updated 5 minutes ago</p>"
+        "<p>Base plan costs ₹1,500 per month.</p></article></body></html>"
+    )
+    html_c = (
+        "<html><head><title>Plan ₹1,500</title></head>"
+        "<body><article><p>Updated 9 minutes ago</p>"
+        "<p>Base plan costs ₹1,500 per month.</p>"
+        "<p>A late cancellation fee applies to all bookings.</p></article></body></html>"
+    )
+
+    def _fetch(body: str):
+        return lambda u: FetchResult(u, 200, "text/html", body, len(body))
+
+    # 1) Initial snapshot A
+    j0 = claim_next_job(pg_engine, now=t0)
+    assert j0 is not None
+    assert (
+        process_job(
+            pg_engine,
+            j0,
+            fetch_fn=_fetch(html_a),
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            risk_fn=_offline_risk,
+            now=t0,
+        )
+        == "completed"
+    )
+
+    # 2) Recheck -> B, confirm -> B (net_changes should have title + price, zero noise)
+    t1 = t0 + timedelta(hours=1)
+    j1 = claim_next_job(pg_engine, now=t1)
+    assert j1 is not None
+    assert (
+        process_job(
+            pg_engine,
+            j1,
+            fetch_fn=_fetch(html_b),
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            risk_fn=_offline_risk,
+            now=t1,
+        )
+        == "change_pending_confirmation"
+    )
+    t2 = t1 + timedelta(minutes=10)
+    j2 = claim_next_job(pg_engine, now=t2)
+    assert j2 is not None
+    assert (
+        process_job(
+            pg_engine,
+            j2,
+            fetch_fn=_fetch(html_b),
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            risk_fn=_offline_risk,
+            now=t2,
+        )
+        == "confirmed"
+    )
+
+    with pg_engine.connect() as conn:
+        net_b = (
+            conn.execute(
+                text(
+                    "SELECT kind, notice_worthy, dismissed FROM net_changes "
+                    "WHERE link_id = :id ORDER BY id"
+                ),
+                {"id": link_id},
+            )
+            .mappings()
+            .all()
+        )
+    assert any(r["kind"] == "price" and r["notice_worthy"] for r in net_b)
+    assert any(r["kind"] == "title" and r["notice_worthy"] for r in net_b)
+
+    # 3) Admin dismisses the price change in DB!
+    with pg_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE changes SET dismissed = TRUE WHERE link_id = :id AND kind = 'price'"),
+            {"id": link_id},
+        )
+        conn.execute(
+            text("UPDATE net_changes SET dismissed = TRUE WHERE link_id = :id AND kind = 'price'"),
+            {"id": link_id},
+        )
+
+    # 4) Later recheck -> C (adds a fee clause), confirm -> C.
+    #    Worker recomputes net_changes (A -> C):
+    #    - The added fee clause MUST be notice_worthy=True & dismissed=False.
+    #    - The previously dismissed price change MUST STAY dismissed=True (never reappears)!
+    t3 = t0 + timedelta(hours=6)
+    j3 = claim_next_job(pg_engine, now=t3)
+    assert j3 is not None
+    assert (
+        process_job(
+            pg_engine,
+            j3,
+            fetch_fn=_fetch(html_c),
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            risk_fn=_offline_risk,
+            now=t3,
+        )
+        == "change_pending_confirmation"
+    )
+    t4 = t3 + timedelta(minutes=10)
+    j4 = claim_next_job(pg_engine, now=t4)
+    assert j4 is not None
+    assert (
+        process_job(
+            pg_engine,
+            j4,
+            fetch_fn=_fetch(html_c),
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            risk_fn=_offline_risk,
+            now=t4,
+        )
+        == "confirmed"
+    )
+
+    with pg_engine.connect() as conn:
+        net_c = (
+            conn.execute(
+                text(
+                    "SELECT kind, notice_worthy, dismissed FROM net_changes "
+                    "WHERE link_id = :id ORDER BY id"
+                ),
+                {"id": link_id},
+            )
+            .mappings()
+            .all()
+        )
+    price_rows = [r for r in net_c if r["kind"] == "price"]
+    added_rows = [r for r in net_c if r["kind"] == "added"]
+    assert price_rows and all(r["dismissed"] is True for r in price_rows)
+    assert added_rows and any(
+        r["notice_worthy"] is True and r["dismissed"] is False for r in added_rows
+    )
+
+
+def test_risk_empty_text_keeps_url_risk_on_failure_reruns_recheck_skips_token(
+    pg_engine: Engine,
+) -> None:
+    t0 = datetime(2026, 5, 1, 0, 0, tzinfo=UTC)
+
+    # 1) Empty-text page with password form referencing PayPal -> snapshot skipped,
+    #    BUT page-based risk check still runs and persists HIGH risk!
+    lid_empty, _ = _insert_link_and_job(
+        pg_engine, code="emprsk1", target_url="https://unrelated.example/login", run_at=t0
+    )
+    empty_phish_html = (
+        "<html><head><title>PayPal Sign In</title></head>"
+        '<body><form action="/steal"><input type="password" name="pw"></form></body></html>'
+    )
+    j_empty = claim_next_job(pg_engine, now=t0)
+    assert j_empty is not None
+    assert (
+        process_job(
+            pg_engine,
+            j_empty,
+            fetch_fn=lambda u: FetchResult(
+                u, 200, "text/html", empty_phish_html, len(empty_phish_html)
+            ),
+            risk_fn=_offline_risk,
+            now=t0,
+        )
+        == "skipped"
+    )
+    with pg_engine.connect() as conn:
+        risk_empty = (
+            conn.execute(
+                text(
+                    "SELECT level FROM risk_checks WHERE link_id = :id "
+                    "ORDER BY checked_at DESC, id DESC LIMIT 1"
+                ),
+                {"id": lid_empty},
+            )
+            .scalar_one()
+        )
+    assert risk_empty == "high"
+
+    # 2) Failed fetch keeps the synchronous URL-based risk check untouched.
+    lid_fail, _ = _insert_link_and_job(
+        pg_engine, code="flrsk01", target_url="http://93.184.216.34/login", run_at=t0
+    )
+    with pg_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO risk_checks (link_id, level, reasons, checked_at) "
+                "VALUES (:id, 'high', CAST('[\"Raw IP\"]' AS jsonb), :ts)"
+            ),
+            {"id": lid_fail, "ts": t0},
+        )
+    j_fail = claim_next_job(pg_engine, now=t0)
+    assert j_fail is not None
+    assert (
+        process_job(
+            pg_engine,
+            j_fail,
+            fetch_fn=lambda _u: (_ for _ in ()).throw(FetchBlockedError("down")),
+            max_attempts=1,
+            risk_fn=_offline_risk,
+            now=t0,
+        )
+        == "failed"
+    )
+    with pg_engine.connect() as conn:
+        risk_fail = conn.execute(
+            text("SELECT level FROM risk_checks WHERE link_id = :id"),
+            {"id": lid_fail},
+        ).scalars().all()
+    assert risk_fail == ["high"]
+
+    # 3) Scheduled recheck re-runs risk checks (benign page later turns into PayPal phishing).
+    lid_re, _ = _insert_link_and_job(
+        pg_engine, code="rersk01", target_url="https://unrelated-blog.example/post", run_at=t0
+    )
+    with pg_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE links SET created_at = :t0 WHERE id = :id"),
+            {"t0": t0, "id": lid_re},
+        )
+    clean_html = (
+        "<html><head><title>Blog</title></head>"
+        "<body><p>Hello world article.</p></body></html>"
+    )
+    phish_html = (
+        "<html><head><title>PayPal Verify</title></head>"
+        "<body><p>Hello world article.</p>"
+        '<form action="/steal"><input type="password" name="pw"></form></body></html>'
+    )
+    j_re0 = claim_next_job(pg_engine, now=t0)
+    assert j_re0 is not None
+    assert (
+        process_job(
+            pg_engine,
+            j_re0,
+            fetch_fn=lambda u: FetchResult(u, 200, "text/html", clean_html, len(clean_html)),
+            robots_fn=lambda _u: "allow",
+            risk_fn=_offline_risk,
+            now=t0,
+        )
+        == "completed"
+    )
+    t1 = t0 + timedelta(hours=1)
+    j_re1 = claim_next_job(pg_engine, now=t1)
+    assert j_re1 is not None and j_re1.type == "recheck"
+    assert (
+        process_job(
+            pg_engine,
+            j_re1,
+            fetch_fn=lambda u: FetchResult(u, 200, "text/html", phish_html, len(phish_html)),
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            risk_fn=_offline_risk,
+            now=t1,
+        )
+        == "unchanged"
+    )
+    with pg_engine.connect() as conn:
+        risks_re = conn.execute(
+            text("SELECT level FROM risk_checks WHERE link_id = :id ORDER BY id ASC"),
+            {"id": lid_re},
+        ).scalars().all()
+    assert risks_re == ["low", "high"]
+
+    # 4) Token URL is NEVER fetched by the worker.
+    _lid_tok, _ = _insert_link_and_job(
+        pg_engine,
+        code="toknf01",
+        target_url="https://example.com/reset?access_token=secret123",
+        run_at=t0,
+    )
+    fetch_called = False
+
+    def _forbid_fetch(_u: str) -> FetchResult:
+        nonlocal fetch_called
+        fetch_called = True
+        raise AssertionError("Token URL must never be fetched")
+
+    j_tok = claim_next_job(pg_engine, now=t0)
+    assert j_tok is not None
+    assert (
+        process_job(
+            pg_engine, j_tok, fetch_fn=_forbid_fetch, risk_fn=_offline_risk, now=t0
+        )
+        == "skipped"
+    )
+    assert fetch_called is False
