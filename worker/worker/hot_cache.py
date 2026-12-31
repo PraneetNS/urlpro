@@ -34,7 +34,11 @@ class CachePurger:
             return
         with engine.connect() as conn:
             code = conn.execute(
-                text("SELECT code FROM links WHERE id = :id AND parent_id IS NULL"),
+                text(
+                    "SELECT COALESCE(d.hostname || '/', '') || l.code FROM links l "
+                    "LEFT JOIN domains d ON d.id = l.domain_id "
+                    "WHERE l.id = :id AND l.parent_id IS NULL"
+                ),
                 {"id": link_id},
             ).scalar_one_or_none()
         if code is not None:
@@ -55,7 +59,7 @@ class CachePurger:
             self._purge_edge(code)
 
     def _purge_edge(self, code: str) -> None:
-        base = f"{self._cfg.base_url.rstrip('/')}/{code}"
+        base = f"https://{code}" if "/" in code else f"{self._cfg.base_url.rstrip('/')}/{code}"
         request = urllib.request.Request(
             self._cfg.edge_purge_url,
             data=json.dumps({"files": [base, f"{base}?s=qr"]}).encode(),

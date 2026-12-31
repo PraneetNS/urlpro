@@ -61,6 +61,19 @@ claimed it, can manage it at `/manage/{code}`:
 
 There is no email service, so addresses are not verified and forgotten passwords cannot be reset.
 
+## Developer features
+
+Sign in and open `/developer` to manage these. API docs are at `/docs` on the API.
+
+- **Custom domains**: point the name at the server and add the TXT record shown. Certificates are
+  issued on first use. An unverified domain serves nothing.
+- **API tokens** go in `Authorization: Bearer rcpt_...` and only work for their scopes.
+- **`Idempotency-Key`** on `POST /api/links` and `POST /api/links/bulk` makes a retry return the
+  first result for 24 hours. Owner tokens are never stored, so a retry does not repeat them.
+- **Webhooks** are signed: `Receipts-Signature: t=<time>,v1=<hmac>`, an HMAC-SHA256 of
+  `<time>.<body>` with the webhook's secret. Failed deliveries are retried 5 times over 15 hours.
+- **QR codes**: `GET /api/links/{code}/qr.svg`. Scans are counted separately.
+
 ## Speed and analytics
 
 Redis is optional (`REDIS_URL`). It caches redirects for links without rules for up to 30 seconds,

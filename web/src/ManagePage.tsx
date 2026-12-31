@@ -1,5 +1,5 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
-import { api, ApiError, errorMessage, recallOwnerToken, rememberOwnerToken } from "./api";
+import { api, API_BASE_URL, ApiError, errorMessage, linkApi, linkPage, recallOwnerToken, rememberOwnerToken } from "./api";
 import { describeEdit, formatTimestampWithZone, toLocalInput } from "./format";
 import { type Routing, RoutingForm } from "./RoutingForm";
 
@@ -39,13 +39,13 @@ export function ManagePage({ code }: { code: string }) {
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
   const [newCodes, setNewCodes] = useState<string[]>([]);
-  const path = `/api/links/${encodeURIComponent(code)}`;
+  const path = (suffix = "") => linkApi(code, suffix);
 
   const load = useCallback(
     async (ownerToken: string | null) => {
       setError(null);
       try {
-        setLink(await api<ManagedLink>(`${path}/manage`, { ownerToken }));
+        setLink(await api<ManagedLink>(linkApi(code, "/manage"), { ownerToken }));
         setNeedsToken(false);
         if (ownerToken) {
           rememberOwnerToken(code, ownerToken);
@@ -58,7 +58,7 @@ export function ManagePage({ code }: { code: string }) {
         }
       }
     },
-    [code, path],
+    [code],
   );
 
   useEffect(() => {
@@ -85,30 +85,30 @@ export function ManagePage({ code }: { code: string }) {
   }
 
   const patch = (body: Record<string, unknown>, message: string) =>
-    run(() => api<ManagedLink>(path, { method: "PATCH", body, ownerToken: token }), message);
+    run(() => api<ManagedLink>(path(), { method: "PATCH", body, ownerToken: token }), message);
 
   const toggle = (action: "disable" | "enable") =>
     run(
-      () => api<ManagedLink>(`${path}/${action}`, { method: "POST", ownerToken: token }),
+      () => api<ManagedLink>(path(`/${action}`), { method: "POST", ownerToken: token }),
       action === "disable" ? "Link disabled." : "Link enabled.",
     );
 
   const claim = () =>
     run(async () => {
-      await api(`${path}/claim`, { method: "POST", body: { owner_token: token } });
-      return api<ManagedLink>(`${path}/manage`, { ownerToken: token });
+      await api(path("/claim"), { method: "POST", body: { owner_token: token } });
+      return api<ManagedLink>(path("/manage"), { ownerToken: token });
     }, "This link is now in your account.");
 
   async function createCodes(count: number) {
     setError(null);
     try {
-      const result = await api<{ codes: string[] }>(`${path}/gate-codes`, {
+      const result = await api<{ codes: string[] }>(path("/gate-codes"), {
         method: "POST",
         body: { count },
         ownerToken: token,
       });
       setNewCodes(result.codes);
-      setLink(await api<ManagedLink>(`${path}/manage`, { ownerToken: token }));
+      setLink(await api<ManagedLink>(path("/manage"), { ownerToken: token }));
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -177,10 +177,10 @@ export function ManagePage({ code }: { code: string }) {
                   Disable link now
                 </button>
               )}
-              <a href={`/${link.code}+`} className="rcpt-btn">
+              <a href={linkPage("receipt", link.code)} className="rcpt-btn">
                 View receipt
               </a>
-              <a href={`/stats/${link.code}`} className="rcpt-btn">
+              <a href={linkPage("stats", link.code)} className="rcpt-btn">
                 Clicks
               </a>
               {signedIn && token && !link.claimed && (
@@ -208,7 +208,7 @@ export function ManagePage({ code }: { code: string }) {
             onSave={(body) =>
               run(
                 () =>
-                  api<ManagedLink>(`${path}/rules`, { method: "PUT", body, ownerToken: token }),
+                  api<ManagedLink>(path("/rules"), { method: "PUT", body, ownerToken: token }),
                 "Routing saved.",
               )
             }
@@ -224,6 +224,23 @@ export function ManagePage({ code }: { code: string }) {
             }}
             onCreateCodes={createCodes}
           />
+
+          {link.redirect_type === 302 && link.status !== "blocked" && (
+            <section className="rcpt-card" aria-label="QR code">
+              <h2 className="rcpt-title">QR code</h2>
+              <img
+                className="rcpt-qr"
+                src={`${API_BASE_URL}${path("/qr.svg")}`}
+                alt={`QR code for ${link.short_url}`}
+              />
+              <p className="rcpt-meta">
+                Scans are counted separately. You can change the destination after printing.
+              </p>
+              <a className="rcpt-btn" href={`${API_BASE_URL}${path("/qr.svg")}`} download={`${link.code}.svg`}>
+                Download SVG
+              </a>
+            </section>
+          )}
 
           {link.edits.length > 0 && (
             <section className="rcpt-card" aria-label="Destination history">

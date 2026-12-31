@@ -1,7 +1,8 @@
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import { AccountPage } from "./AccountPage";
 import { AdminPage } from "./AdminPage";
-import { API_BASE_URL, rememberOwnerToken } from "./api";
+import { api, API_BASE_URL, linkPage, rememberOwnerToken } from "./api";
+import { DeveloperPage } from "./DeveloperPage";
 import { ManagePage } from "./ManagePage";
 import { PreviewPage } from "./PreviewPage";
 import { PrivacyPage } from "./PrivacyPage";
@@ -13,6 +14,7 @@ interface CreatedLink {
   target_url: string;
   owner_token: string;
   claimed?: boolean;
+  domain?: string | null;
   snapshot_skipped?: boolean;
   warnings?: string[];
 }
@@ -33,6 +35,9 @@ export function App() {
   if (path === "/account" || path === "/account/") {
     return <AccountPage />;
   }
+  if (path === "/developer" || path === "/developer/") {
+    return <DeveloperPage />;
+  }
   const manageMatch = /^\/manage\/([A-Za-z0-9_-]+)\/?$/.exec(path);
   if (manageMatch) {
     return <ManagePage code={manageMatch[1]} />;
@@ -52,6 +57,17 @@ function CreateLinkPage() {
   const [url, setUrl] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [domains, setDomains] = useState<string[] | null>(null);
+  const [slug, setSlug] = useState("");
+  const [domain, setDomain] = useState("");
+
+  // Own link names and domains need an account. Everyone else sees the plain form.
+  useEffect(() => {
+    api<{ hostname: string; verified: boolean }[]>("/api/domains").then(
+      (found) => setDomains(found.filter((d) => d.verified).map((d) => d.hostname)),
+      () => setDomains(null),
+    );
+  }, []);
   const [result, setResult] = useState<CreatedLink | null>(null);
   const [copiedField, setCopiedField] = useState<"url" | "token" | null>(null);
 
@@ -73,7 +89,11 @@ function CreateLinkPage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
-        body: JSON.stringify({ url: trimmed }),
+        body: JSON.stringify({
+          url: trimmed,
+          ...(slug.trim() && { slug: slug.trim() }),
+          ...(domain && { domain }),
+        }),
       });
 
       const data = (await response.json()) as CreatedLink & { detail?: string };
@@ -83,7 +103,7 @@ function CreateLinkPage() {
       }
 
       rememberOwnerToken(data.code, data.owner_token);
-      setResult(data);
+      setResult({ ...data, domain: domain || null });
     } catch {
       setError("Could not reach the Receipts API. Please try again.");
     } finally {
@@ -135,6 +155,39 @@ function CreateLinkPage() {
             width: "100%",
           }}
         />
+        {domains && (
+          <details className="rcpt-form">
+            <summary>Choose the link name</summary>
+            <label>
+              Link name (optional)
+              <input
+                className="rcpt-input"
+                placeholder="spring-sale"
+                pattern="[A-Za-z0-9][A-Za-z0-9_\-]{2,31}"
+                title="3 to 32 letters, digits, hyphens or underscores"
+                value={slug}
+                onChange={(e) => setSlug(e.target.value)}
+              />
+            </label>
+            {domains.length > 0 && (
+              <label>
+                Domain
+                <select
+                  className="rcpt-input"
+                  value={domain}
+                  onChange={(e) => setDomain(e.target.value)}
+                >
+                  <option value="">Receipts</option>
+                  {domains.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </details>
+        )}
         <button type="submit" disabled={submitting} className="rcpt-btn rcpt-btn-primary">
           {submitting ? "Creating…" : "Create short link"}
         </button>
@@ -161,10 +214,10 @@ function CreateLinkPage() {
               <button type="button" className="rcpt-btn" onClick={() => copyText(result.short_url, "url")}>
                 {copiedField === "url" ? "Copied" : "Copy link"}
               </button>
-              <a href={`/${result.code}+`} className="rcpt-btn">
+              <a href={linkPage("receipt", result.code, result.domain)} className="rcpt-btn">
                 View receipt (/{result.code}+)
               </a>
-              <a href={`/manage/${result.code}`} className="rcpt-btn">
+              <a href={linkPage("manage", result.code, result.domain)} className="rcpt-btn">
                 Manage link
               </a>
             </div>

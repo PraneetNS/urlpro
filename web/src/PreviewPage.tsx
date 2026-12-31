@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { API_BASE_URL, linkApi } from "./api";
 import { downloadChangeCard } from "./changeCard";
 import { computeWordDiff } from "./diffHighlight";
 import { describeEdit, formatTimestampWithZone } from "./format";
@@ -54,8 +55,6 @@ export interface LinkPreviewData {
     last_checked_at: string | null;
   }[];
 }
-
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "http://localhost:8000";
 
 const KIND_LABELS: Record<string, string> = {
   price: "Price change",
@@ -150,7 +149,7 @@ export function PreviewPage({ code }: PreviewPageProps) {
     setLoading(true);
     setError(null);
 
-    fetch(`${API_BASE_URL.replace(/\/$/, "")}/api/links/${encodeURIComponent(code)}`)
+    fetch(`${API_BASE_URL}${linkApi(code)}`)
       .then(async (res) => {
         if (!res.ok) {
           const body = (await res.json().catch(() => ({}))) as { detail?: string };
@@ -183,7 +182,7 @@ export function PreviewPage({ code }: PreviewPageProps) {
     setReportedIds((prev) => ({ ...prev, [changeId]: "submitting" }));
     try {
       const res = await fetch(
-        `${API_BASE_URL.replace(/\/$/, "")}/api/links/${encodeURIComponent(code)}/report`,
+        `${API_BASE_URL}${linkApi(code, "/report")}`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },

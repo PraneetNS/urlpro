@@ -151,7 +151,8 @@ class HotCache:
                 self._unpurged.discard(code)
 
     def _purge_edge(self, code: str) -> None:
-        base = f"{self._cfg.base_url.rstrip('/')}/{code}"
+        # Keys of links on custom domains already start with their host.
+        base = f"https://{code}" if "/" in code else f"{self._cfg.base_url.rstrip('/')}/{code}"
         body = json.dumps({"files": [base, f"{base}?s=qr"]}).encode()
         headers = {
             "Content-Type": "application/json",

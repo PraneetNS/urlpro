@@ -20,7 +20,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 class Base(DeclarativeBase):
@@ -48,7 +48,22 @@ class Link(Base):
             " AND NOT has_routing)",
             name="ck_links_permanent_plain",
         ),
-        UniqueConstraint("code", name="uq_links_code"),
+        # A code is unique within its domain; no domain means our own.
+        Index(
+            "uq_links_code",
+            "code",
+            unique=True,
+            postgresql_where=text("domain_id IS NULL"),
+            sqlite_where=text("domain_id IS NULL"),
+        ),
+        Index(
+            "uq_links_domain_id_code",
+            "domain_id",
+            "code",
+            unique=True,
+            postgresql_where=text("domain_id IS NOT NULL"),
+            sqlite_where=text("domain_id IS NOT NULL"),
+        ),
         Index("ix_links_next_check_at", "next_check_at"),
         Index("ix_links_owner_id", "owner_id"),
         Index("ix_links_parent_id", "parent_id"),
@@ -79,6 +94,10 @@ class Link(Base):
     parent_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=True
     )
+    domain_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("domains.id", ondelete="CASCADE"), nullable=True
+    )
+    domain: Mapped["Domain | None"] = relationship()
     has_routing: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
     redirect_type: Mapped[int] = mapped_column(Integer, server_default="302", nullable=False)
     starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -92,6 +111,16 @@ class Link(Base):
         DateTime(timezone=True), nullable=True
     )
     destination_rev: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+
+    @property
+    def host(self) -> str | None:
+        """The custom domain this link lives on, if any."""
+        return self.domain.hostname if self.domain_id is not None else None
+
+    @property
+    def key(self) -> str:
+        """Names the link across domains, for caches."""
+        return f"{self.host}/{self.code}" if self.host else self.code
 
 
 class Snapshot(Base):
@@ -450,3 +479,110 @@ class DailyStat(Base):
     dimension: Mapped[str] = mapped_column(String(12), primary_key=True)
     value: Mapped[str] = mapped_column(String(253), primary_key=True)
     clicks: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+def _json(nullable: bool = False) -> Mapped[Any]:
+    return mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=nullable)
+
+
+def _pk() -> Mapped[int]:
+    return mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
+
+
+def _user_fk() -> Mapped[int]:
+    return mapped_column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+
+
+def _created() -> Mapped[datetime]:
+    return mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class Domain(Base):
+    __tablename__ = "domains"
+    __table_args__ = (
+        UniqueConstraint("user_id", "hostname", name="uq_domains_user_id_hostname"),
+        Index(
+            "uq_domains_verified_hostname",
+            "hostname",
+            unique=True,
+            postgresql_where=text("verified_at IS NOT NULL"),
+            sqlite_where=text("verified_at IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[int] = _pk()
+    user_id: Mapped[int] = _user_fk()
+    hostname: Mapped[str] = mapped_column(String(253), nullable=False)
+    verify_token: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = _created()
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ApiToken(Base):
+    __tablename__ = "api_tokens"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_api_tokens_token_hash"),
+        Index("ix_api_tokens_user_id", "user_id"),
+    )
+
+    id: Mapped[int] = _pk()
+    user_id: Mapped[int] = _user_fk()
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    scopes: Mapped[list[str]] = _json()
+    created_at: Mapped[datetime] = _created()
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class IdempotencyKey(Base):
+    __tablename__ = "idempotency_keys"
+    __table_args__ = (
+        UniqueConstraint("scope", "key_hash", name="uq_idempotency_keys_scope_key_hash"),
+        Index("ix_idempotency_keys_created_at", "created_at"),
+    )
+
+    id: Mapped[int] = _pk()
+    scope: Mapped[str] = mapped_column(String(80), nullable=False)
+    key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    response: Mapped[dict[str, Any] | None] = _json(nullable=True)
+    created_at: Mapped[datetime] = _created()
+
+
+class Webhook(Base):
+    __tablename__ = "webhooks"
+    __table_args__ = (Index("ix_webhooks_user_id", "user_id"),)
+
+    id: Mapped[int] = _pk()
+    user_id: Mapped[int] = _user_fk()
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    secret: Mapped[str] = mapped_column(String(80), nullable=False)
+    events: Mapped[list[str]] = _json()
+    created_at: Mapped[datetime] = _created()
+
+
+class Delivery(Base):
+    __tablename__ = "deliveries"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'delivered', 'failed')", name="ck_deliveries_status"
+        ),
+        UniqueConstraint("webhook_id", "event_key", name="uq_deliveries_webhook_id_event_key"),
+        Index("ix_deliveries_status_next", "status", "next_attempt_at"),
+    )
+
+    id: Mapped[int] = _pk()
+    webhook_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("webhooks.id", ondelete="CASCADE"), nullable=False
+    )
+    event: Mapped[str] = mapped_column(String(40), nullable=False)
+    event_key: Mapped[str] = mapped_column(String(120), nullable=False)
+    payload: Mapped[dict[str, Any]] = _json()
+    status: Mapped[str] = mapped_column(String(16), server_default="pending", nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    next_attempt_at: Mapped[datetime] = _created()
+    response_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = _created()

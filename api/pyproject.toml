@@ -5,12 +5,14 @@ description = "Receipts FastAPI service and database migrations"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "alembic>=1.14.0",
+    "dnspython>=2.9.2",
     "fastapi>=0.115.0",
     "maxminddb>=3.3.0",
     "pgvector>=0.3.6",
     "psycopg[binary]>=3.2.0",
     "pydantic-settings>=2.7.0",
     "redis>=8.2.1",
+    "segno>=1.6.6",
     "sqlalchemy>=2.0.36",
     "uvicorn[standard]>=0.34.0",
 ]

@@ -105,6 +105,18 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  webhooks:
+    build:
+      context: ./worker
+    command: ["uv", "run", "--frozen", "--no-dev", "python", "-m", "worker.webhooks"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-receipts}:${POSTGRES_PASSWORD:-receipts}@db:5432/${POSTGRES_DB:-receipts}
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
   web:
     build:
       context: ./web

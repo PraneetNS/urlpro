@@ -71,6 +71,7 @@ def gate_page(
     *,
     code: str,
     gate_type: str,
+    query: str = "",
     error: str | None = None,
     status_code: int = 200,
     headers: dict[str, str] | None = None,
@@ -83,7 +84,7 @@ def gate_page(
         autocomplete = "one-time-code"
     error_html = f'<p class="error" role="alert">{html.escape(error)}</p>' if error else ""
     body = f"""{error_html}
-    <form method="post" action="/{html.escape(code, quote=True)}">
+    <form method="post" action="/{html.escape(code + query, quote=True)}">
       <label for="secret">{label}</label>
       <input id="secret" name="secret" {field} autocomplete="{autocomplete}"
         maxlength="256" required autofocus />

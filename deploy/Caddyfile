@@ -1,3 +1,11 @@
+{
+    # Certificates for custom domains are requested on first use, but only for names that
+    # an account has verified.
+    on_demand_tls {
+        ask http://api:8000/internal/tls-check
+    }
+}
+
 {$SITE_DOMAIN} {
     encode zstd gzip
 
@@ -8,6 +16,11 @@
         -Server
     }
 
+    # Only the web server itself may ask about certificates.
+    handle /internal/* {
+        respond 404
+    }
+
     # API & health routes
     @api path /health /api /api/*
     handle @api {
@@ -16,7 +29,7 @@
 
     # SPA routes and preview pages (/{code}+)
     @web {
-        path / /account /account/ /manage/* /stats/* /admin /admin/* /privacy /removal /assets/* /favicon* /index.html /*+
+        path / /account /account/ /manage/* /stats/* /developer /developer/ /admin /admin/* /privacy /removal /assets/* /favicon* /index.html /*+
     }
     handle @web {
         reverse_proxy web:80
@@ -26,4 +39,18 @@
     handle {
         reverse_proxy api:8000
     }
+}
+
+# Custom domains. The API serves only their own short links and refuses unverified names.
+https:// {
+    tls {
+        on_demand
+    }
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+    reverse_proxy api:8000
 }

@@ -159,7 +159,7 @@ jobs:
           migrate_exit=$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -a -q migrate)")
           echo "migrate exit code: ${migrate_exit}"
           test "${migrate_exit}" = "0"
-          for svc in db redis api worker analytics web; do
+          for svc in db redis api worker analytics webhooks web; do
             state=$(docker inspect -f '{{.State.Status}}' "$(docker compose ps -a -q "${svc}")")
             echo "${svc} state: ${state}"
             test "${state}" = "running"
@@ -302,6 +302,16 @@ jobs:
           curl -fsS http://127.0.0.1:80/privacy | grep -q '<title>Receipts</title>'
           curl -fsS http://127.0.0.1:80/api/info | grep -q 'abuse@example.com'
           curl -fsS -H "Authorization: Bearer ${ADMIN_TOKEN}" http://127.0.0.1:80/api/admin/metrics | grep -q '"jobs_pending"'
+      - name: Verify custom domains serve nothing until verified
+        run: |
+          status() { curl -sS -o /dev/null -w "%{http_code}" "$@"; }
+          test "$(status -H 'Host: go.unverified.example' http://127.0.0.1:80/health)" = "404"
+          test "$(status 'http://127.0.0.1:80/internal/tls-check?domain=x.example')" = "404"
+          # No certificate is issued for a name nobody has verified.
+          if curl -sSk --resolve go.unverified.example:443:127.0.0.1 https://go.unverified.example/; then
+            echo "ERROR: TLS succeeded for an unverified domain"
+            exit 1
+          fi
       - name: Test PostgreSQL backup and restore
         env:
           SITE_DOMAIN: ":80"

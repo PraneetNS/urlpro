@@ -385,3 +385,21 @@ summary + .rcpt-form {
   background: #257de0;
   border-radius: 0 3px 3px 0;
 }
+
+.rcpt-row {
+  border-top: 1px solid #e2e8f0;
+  padding: 0.75rem 0;
+}
+
+.rcpt-form .rcpt-choice {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-weight: 400;
+}
+
+.rcpt-qr {
+  display: block;
+  width: 10rem;
+  height: 10rem;
+}

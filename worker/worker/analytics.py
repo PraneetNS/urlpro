@@ -16,11 +16,12 @@ from datetime import datetime
 
 import redis
 from sqlalchemy import create_engine, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 
 from worker.alerts import AlertNotifier
 from worker.config import WorkerSettings, get_worker_settings
 from worker.logging_utils import configure_structured_logging
+from worker.webhooks import queue_event
 
 logger = logging.getLogger("receipts.worker.analytics")
 
@@ -30,6 +31,7 @@ GROUP = "analytics"
 CONSUMER = "analytics-1"
 BATCH_SIZE = 500
 PRUNE_EVERY_SECONDS = 3600
+MILESTONES = (100, 1_000, 10_000, 100_000, 1_000_000)
 
 # Totals are built from the rows that were really inserted, in the same statement.
 _STORE_SQL = text(
@@ -67,7 +69,8 @@ _STORE_SQL = text(
         ON CONFLICT (link_id, day, kind, dimension, value)
         DO UPDATE SET clicks = daily_stats.clicks + EXCLUDED.clicks
     )
-    SELECT count(*) FROM inserted
+    SELECT link_id, count(*) AS stored, count(*) FILTER (WHERE kind = 'human') AS people
+    FROM inserted GROUP BY link_id ORDER BY link_id
     """
 )
 
@@ -99,7 +102,33 @@ def store_events(engine: Engine, batch: list[dict[str, str]]) -> int:
     if not events:
         return 0
     with engine.begin() as conn:
-        return int(conn.execute(_STORE_SQL, {"events": json.dumps(events)}).scalar_one())
+        links = conn.execute(_STORE_SQL, {"events": json.dumps(events)}).all()
+        for link in links:
+            if link.people:
+                _announce_milestones(conn, link.link_id, link.people)
+    return sum(link.stored for link in links)
+
+
+def _announce_milestones(conn: Connection, link_id: int, new_clicks: int) -> None:
+    """Queue a webhook for each round number that this batch has just passed."""
+    total = int(
+        conn.execute(
+            text(
+                "SELECT sum(clicks) FROM daily_stats "
+                "WHERE link_id = :id AND kind = 'human' AND dimension = 'total'"
+            ),
+            {"id": link_id},
+        ).scalar_one()
+    )
+    for milestone in MILESTONES:
+        if total - new_clicks < milestone <= total:
+            queue_event(
+                conn,
+                link_id=link_id,
+                event="link.click_milestone",
+                event_key=f"clicks:{link_id}:{milestone}",
+                data={"clicks": milestone},
+            )
 
 
 def ensure_group(client: redis.Redis) -> None:

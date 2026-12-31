@@ -28,6 +28,7 @@ EXPECTED_TABLES: dict[str, set[str]] = {
         "destination_rev",
         "parent_id",
         "has_routing",
+        "domain_id",
     },
     "snapshots": {
         "id",
@@ -122,6 +123,31 @@ EXPECTED_TABLES: dict[str, set[str]] = {
         "source",
     },
     "daily_stats": {"link_id", "day", "kind", "dimension", "value", "clicks"},
+    "domains": {"id", "user_id", "hostname", "verify_token", "created_at", "verified_at"},
+    "api_tokens": {
+        "id",
+        "user_id",
+        "name",
+        "token_hash",
+        "scopes",
+        "created_at",
+        "expires_at",
+    },
+    "idempotency_keys": {"id", "scope", "key_hash", "request_hash", "response", "created_at"},
+    "webhooks": {"id", "user_id", "url", "secret", "events", "created_at"},
+    "deliveries": {
+        "id",
+        "webhook_id",
+        "event",
+        "event_key",
+        "payload",
+        "status",
+        "attempts",
+        "next_attempt_at",
+        "response_status",
+        "last_error",
+        "created_at",
+    },
     "attempt_counters": {"key", "window_start", "attempts"},
 }
 
@@ -141,6 +167,6 @@ def test_alembic_has_single_head_revision() -> None:
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
     assert len(heads) == 1
-    assert heads[0] == "0011_analytics"
+    assert heads[0] == "0012_developer_features"
     for rev in script.walk_revisions():
         assert len(rev.revision) <= 32, f"Revision ID exceeds VARCHAR(32): {rev.revision}"

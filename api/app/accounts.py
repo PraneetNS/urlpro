@@ -1,14 +1,12 @@
 """Accounts, cookie sessions and link ownership checks."""
 
-from __future__ import annotations
-
 import re
 import secrets
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from pydantic import BaseModel
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
@@ -16,7 +14,8 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.db import get_db
-from app.models import Link, User, UserSession
+from app.links import link_url, load_link_or_404
+from app.models import ApiToken, Link, User, UserSession
 from app.rate_limit import get_client_ip
 from app.security import hash_password, hash_token, verify_owner_token, verify_password
 from app.throttle import Limit, client_subject, refund_attempt, reserve_attempt
@@ -31,6 +30,10 @@ _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(16))
 
 
+TOKEN_PREFIX = "rcpt_"
+Scope = Literal["links:read", "links:write", "stats:read", "domains", "webhooks"]
+
+
 class CredentialsRequest(BaseModel):
     email: str
     password: str
@@ -42,6 +45,7 @@ class UserResponse(BaseModel):
 
 class OwnedLinkItem(BaseModel):
     code: str
+    domain: str | None
     short_url: str
     target_url: str
     status: str
@@ -81,10 +85,11 @@ def too_many_attempts(retry_after: int) -> HTTPException:
     )
 
 
-def optional_user(
+def session_user(
     request: Request,
     db: Annotated[Session, Depends(get_db)],
 ) -> User | None:
+    """The person signed in with a cookie. API tokens do not count."""
     token = request.cookies.get(SESSION_COOKIE)
     if not token:
         return None
@@ -98,25 +103,60 @@ def optional_user(
     ).scalar_one_or_none()
 
 
-def require_user(user: Annotated[User | None, Depends(optional_user)]) -> User:
+def _sign_in_required() -> HTTPException:
+    return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Sign in required.")
+
+
+def require_session_user(user: Annotated[User | None, Depends(session_user)]) -> User:
     if user is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Sign in required.")
+        raise _sign_in_required()
     return user
 
 
-def load_link_or_404(db: Session, code: str) -> Link:
-    link = db.execute(
-        select(Link).where(Link.code == code, Link.parent_id.is_(None))
-    ).scalar_one_or_none()
-    if link is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Link not found.")
-    return link
+def optional_user(scope: Scope) -> Callable[..., User | None]:
+    """The account behind a sign-in cookie, or behind an API token that has this scope."""
+
+    def find_user(
+        db: Annotated[Session, Depends(get_db)],
+        by_cookie: Annotated[User | None, Depends(session_user)],
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> User | None:
+        raw = extract_bearer_token(authorization) or ""
+        if not raw.startswith(TOKEN_PREFIX):
+            return by_cookie
+        token = db.execute(
+            select(ApiToken).where(ApiToken.token_hash == hash_token(raw))
+        ).scalar_one_or_none()
+        expires_at = as_utc(token.expires_at) if token is not None else None
+        if token is None or (expires_at is not None and expires_at <= datetime.now(UTC)):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired API token."
+            )
+        if scope not in token.scopes:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"This API token does not have the {scope} scope.",
+            )
+        return db.get_one(User, token.user_id)
+
+    return find_user
+
+
+def require_user(scope: Scope) -> Callable[..., User]:
+    def find_user(user: Annotated[User | None, Depends(optional_user(scope))]) -> User:
+        if user is None:
+            raise _sign_in_required()
+        return user
+
+    return find_user
 
 
 def authorize_owner(link: Link, *, token: str | None, user: User | None) -> None:
     """Allow the claiming account or whoever holds the owner token."""
     if user is not None and link.owner_id == user.id:
         return
+    if token and token.startswith(TOKEN_PREFIX):
+        token = None
     if token:
         if verify_owner_token(token, link.owner_token_hash):
             return
@@ -270,12 +310,12 @@ def register_account_routes(app: FastAPI, cfg: Settings) -> None:
         return {"signed_out": True}
 
     @app.get("/api/auth/me", response_model=UserResponse, tags=["accounts"])
-    def me(user: Annotated[User, Depends(require_user)]) -> UserResponse:
+    def me(user: Annotated[User, Depends(require_session_user)]) -> UserResponse:
         return UserResponse(email=user.email)
 
     @app.get("/api/auth/links", response_model=list[OwnedLinkItem], tags=["accounts"])
     def my_links(
-        user: Annotated[User, Depends(require_user)],
+        user: Annotated[User, Depends(require_user("links:read"))],
         db: Annotated[Session, Depends(get_db)],
     ) -> list[OwnedLinkItem]:
         links = (
@@ -287,11 +327,11 @@ def register_account_routes(app: FastAPI, cfg: Settings) -> None:
             .scalars()
             .all()
         )
-        base = cfg.base_url.rstrip("/")
         return [
             OwnedLinkItem(
                 code=link.code,
-                short_url=f"{base}/{link.code}",
+                domain=link.host,
+                short_url=link_url(cfg, link),
                 target_url=link.target_url,
                 status=link.status,
                 disabled=link.disabled_at is not None,
@@ -309,16 +349,17 @@ def register_account_routes(app: FastAPI, cfg: Settings) -> None:
     def claim_link(
         code: str,
         payload: ClaimRequest,
-        user: Annotated[User, Depends(require_user)],
+        user: Annotated[User, Depends(require_user("links:write"))],
         db: Annotated[Session, Depends(get_db)],
+        domain: str | None = None,
     ) -> OwnedLinkItem:
+        found = load_link_or_404(db, code, domain)
         link = db.execute(
             select(Link)
-            .where(Link.code == code, Link.parent_id.is_(None))
+            .where(Link.id == found.id)
             .with_for_update(key_share=True)
-        ).scalar_one_or_none()
-        if link is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Link not found.")
+            .execution_options(populate_existing=True)
+        ).scalar_one()
         if not verify_owner_token(payload.owner_token.strip(), link.owner_token_hash):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN, detail="Invalid owner token."
@@ -336,7 +377,8 @@ def register_account_routes(app: FastAPI, cfg: Settings) -> None:
         db.commit()
         return OwnedLinkItem(
             code=link.code,
-            short_url=f"{cfg.base_url.rstrip('/')}/{link.code}",
+            domain=link.host,
+            short_url=link_url(cfg, link),
             target_url=link.target_url,
             status=link.status,
             disabled=link.disabled_at is not None,

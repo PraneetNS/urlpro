@@ -692,3 +692,71 @@ def fetch_url(
             allowed_content_types=allowed_content_types,
         )
     )
+
+
+async def post_json_async(
+    url: str,
+    body: bytes,
+    headers: dict[str, str],
+    *,
+    resolver: Resolver = default_resolver,
+    transport_factory: TransportFactory | None = None,
+    total_deadline_seconds: float = TOTAL_DEADLINE_SECONDS,
+) -> int:
+    """POST JSON to a user-supplied address under the same address rules as page fetches.
+
+    Returns the HTTP status. Redirects are not followed and the response body is not read.
+    """
+    scheme, ascii_host, port, path, query = _parse_and_validate_url(url)
+    if scheme != "https":
+        raise FetchBlockedError("Webhook addresses must use https.")
+    try:
+        async with asyncio.timeout(total_deadline_seconds):
+            last_error: Exception | None = None
+            for ip in await _resolve_and_validate_host(ascii_host, port, resolver):
+                pinned_host = f"[{ip}]" if ":" in ip else ip
+                async with httpx.AsyncClient(
+                    trust_env=False,
+                    follow_redirects=False,
+                    transport=transport_factory() if transport_factory else None,
+                ) as client:
+                    try:
+                        async with client.stream(
+                            "POST",
+                            urlunsplit((scheme, f"{pinned_host}:{port}", path, query, "")),
+                            content=body,
+                            headers={
+                                **headers,
+                                "Host": ascii_host if port == 443 else f"{ascii_host}:{port}",
+                                "User-Agent": get_user_agent(),
+                                "Content-Type": "application/json",
+                            },
+                            extensions={"sni_hostname": ascii_host},
+                            timeout=httpx.Timeout(
+                                total_deadline_seconds, connect=CONNECT_TIMEOUT_SECONDS
+                            ),
+                        ) as response:
+                            return response.status_code
+                    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                        last_error = exc
+                    except (httpx.InvalidURL, httpx.HTTPError, UnicodeError) as exc:
+                        raise FetchError(f"HTTP request error: {exc}") from exc
+            raise FetchError(f"Could not connect to {ascii_host!r}: {last_error}")
+    except TimeoutError as exc:
+        raise FetchTimeoutError("The receiver took too long to answer.") from exc
+
+
+def post_json(
+    url: str,
+    body: bytes,
+    headers: dict[str, str],
+    *,
+    resolver: Resolver = default_resolver,
+    transport_factory: TransportFactory | None = None,
+) -> int:
+    """Synchronous entry point for post_json_async."""
+    return asyncio.run(
+        post_json_async(
+            url, body, headers, resolver=resolver, transport_factory=transport_factory
+        )
+    )

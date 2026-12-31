@@ -16,10 +16,10 @@ _RETENTION_SECONDS = 24 * 60 * 60
 _RESERVE_SQL = text(
     """
     INSERT INTO attempt_counters (key, window_start, attempts)
-    VALUES (:key, :now, 1)
+    VALUES (:key, :now, :cost)
     ON CONFLICT (key) DO UPDATE SET
         attempts = CASE WHEN attempt_counters.window_start <= :cutoff
-                        THEN 1 ELSE attempt_counters.attempts + 1 END,
+                        THEN :cost ELSE attempt_counters.attempts + :cost END,
         window_start = CASE WHEN attempt_counters.window_start <= :cutoff
                             THEN :now ELSE attempt_counters.window_start END
     RETURNING attempts, window_start
@@ -53,7 +53,7 @@ def client_subject(client_ip: str) -> str:
     return str(addr)
 
 
-def reserve_attempt(db: Session, limits: list[Limit]) -> int | None:
+def reserve_attempt(db: Session, limits: list[Limit], *, cost: int = 1) -> int | None:
     """Count one attempt before it is checked, so parallel guesses cannot slip through.
 
     Commits immediately. Returns None when allowed, else the seconds to wait. Limits are
@@ -69,7 +69,12 @@ def reserve_attempt(db: Session, limits: list[Limit]) -> int | None:
     for limit in limits:
         row = db.execute(
             _RESERVE_SQL,
-            {"key": limit.key, "now": now, "cutoff": now - limit.window_seconds},
+            {
+                "key": limit.key,
+                "now": now,
+                "cutoff": now - limit.window_seconds,
+                "cost": cost,
+            },
         ).one()
         db.commit()
         if row.attempts > limit.max_attempts:

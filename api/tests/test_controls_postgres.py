@@ -143,3 +143,22 @@ def test_database_itself_refuses_301_with_rules(
     code, _headers = _create(clients[0], redirect_type=301)
     with pytest.raises(IntegrityError, match="ck_links_permanent_plain"), engine.begin() as conn:
         conn.execute(text(f"UPDATE links SET {rule} WHERE code = :code"), {"code": code})
+
+
+def test_parallel_requests_with_one_idempotency_key_create_one_link(
+    engine: Engine, clients: list[TestClient]
+) -> None:
+    headers = {"Idempotency-Key": f"race-{os.urandom(8).hex()}"}
+    codes: list[str] = []
+
+    def create(i: int) -> int:
+        url = f"https://example.com/{headers['Idempotency-Key']}"
+        resp = clients[i % 4].post("/api/links", json={"url": url}, headers=headers)
+        codes.append(resp.json()["code"])
+        return resp.status_code
+
+    assert _together(8, create) == {201: 8}
+    assert len(set(codes)) == 1
+    with Session(engine) as db:
+        found = db.execute(select(Link).where(Link.target_url.endswith(headers["Idempotency-Key"])))
+        assert len(found.all()) == 1

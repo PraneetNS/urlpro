@@ -28,6 +28,7 @@ from worker.fetcher import (
 from worker.risk import RiskAssessment, assess_risk
 from worker.robots import RobotsDecision, check_robots_txt
 from worker.schedule import CONFIRMATION_DELAY, compute_next_check_at, should_mark_dead
+from worker.webhooks import queue_event
 
 logger = logging.getLogger("receipts.worker.queue")
 
@@ -417,6 +418,13 @@ def _record_scheduled_failure(
                     "first_failure": first_failure,
                     "link_id": job.link_id,
                 },
+            )
+            queue_event(
+                conn,
+                link_id=job.link_id,
+                event="link.broken",
+                event_key=f"broken:{job.link_id}:{job.id}",
+                data={"url": job.target_url, "failures": new_failures},
             )
             logger.info(
                 "Marked link %s dead after %s failures: %s",
@@ -1033,7 +1041,19 @@ def _insert_risk_check_in_tx(
     assessment: RiskAssessment,
     checked_at: datetime,
 ) -> None:
-    conn.execute(
+    before = conn.execute(
+        text(
+            """
+            SELECT level FROM risk_checks
+            WHERE link_id = :link_id
+              AND destination_rev = (SELECT destination_rev FROM links WHERE id = :link_id)
+            ORDER BY checked_at DESC, id DESC
+            LIMIT 1
+            """
+        ),
+        {"link_id": link_id},
+    ).scalar_one_or_none()
+    risk_id = conn.execute(
         text(
             """
             INSERT INTO risk_checks (link_id, level, reasons, checked_at, destination_rev)
@@ -1044,6 +1064,7 @@ def _insert_risk_check_in_tx(
                 :checked_at,
                 (SELECT destination_rev FROM links WHERE id = :link_id)
             )
+            RETURNING id
             """
         ),
         {
@@ -1052,7 +1073,15 @@ def _insert_risk_check_in_tx(
             "reasons": json.dumps(assessment.reasons),
             "checked_at": checked_at,
         },
-    )
+    ).scalar_one()
+    if assessment.level == "high" and before != "high":
+        queue_event(
+            conn,
+            link_id=link_id,
+            event="link.flagged",
+            event_key=f"flagged:{link_id}:{risk_id}",
+            data={"level": "high", "reasons": assessment.reasons},
+        )
 
 
 def process_job(

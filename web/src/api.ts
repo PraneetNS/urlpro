@@ -59,7 +59,31 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Something went wrong.";
 }
 
-const tokenKey = (code: string) => `rcpt-owner-${code}`;
+/** The custom domain named in the page address, if this page is about a link on one. */
+const currentDomain = () => new URLSearchParams(window.location.search).get("domain");
+
+/** API path for a link, including its custom domain. */
+export function linkApi(
+  code: string,
+  suffix = "",
+  params: Record<string, string> = {},
+): string {
+  const domain = currentDomain();
+  const query = new URLSearchParams(domain ? { ...params, domain } : params).toString();
+  return `/api/links/${encodeURIComponent(code)}${suffix}${query && `?${query}`}`;
+}
+
+/** Address of a page about a link, including its custom domain. */
+export function linkPage(
+  page: "manage" | "stats" | "receipt",
+  code: string,
+  domain: string | null = currentDomain(),
+): string {
+  const path = page === "receipt" ? `/${code}+` : `/${page}/${code}`;
+  return domain ? `${path}?domain=${encodeURIComponent(domain)}` : path;
+}
+
+const tokenKey = (code: string) => `rcpt-owner-${currentDomain() ?? ""}${code}`;
 
 /** Owner tokens stay in this tab only and disappear when it closes. */
 export function rememberOwnerToken(code: string, token: string): void {

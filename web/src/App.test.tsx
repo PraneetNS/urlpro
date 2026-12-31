@@ -6,8 +6,18 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/** Answer the create request; the visitor is not signed in. */
+function replyToCreate(body: unknown, status: number) {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) =>
+    init?.method === "POST"
+      ? new Response(JSON.stringify(body), { status })
+      : new Response("{}", { status: 401 }),
+  );
+}
+
 describe("App create page", () => {
   it("renders the create form and promise limit notice", () => {
+    replyToCreate({}, 201);
     render(<App />);
     expect(screen.getByRole("heading", { name: "Receipts" })).toBeInTheDocument();
     expect(screen.getByLabelText(/destination url/i)).toBeInTheDocument();
@@ -16,17 +26,12 @@ describe("App create page", () => {
   });
 
   it("submits a URL and displays the short link and one-time owner token", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({
+    replyToCreate({
           code: "Ab12Cd3",
           short_url: "http://localhost:8000/Ab12Cd3",
           target_url: "https://example.com/news",
           owner_token: "secret-owner-token-123",
-        }),
-        { status: 201, headers: { "Content-Type": "application/json" } },
-      ),
-    );
+        }, 201);
 
     render(<App />);
     fireEvent.change(screen.getByLabelText(/destination url/i), {
@@ -42,12 +47,7 @@ describe("App create page", () => {
   });
 
   it("displays an error alert when the API rejects the URL", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      new Response(JSON.stringify({ detail: "Only http and https URLs are allowed." }), {
-        status: 422,
-        headers: { "Content-Type": "application/json" },
-      }),
-    );
+    replyToCreate({ detail: "Only http and https URLs are allowed." }, 422);
 
     render(<App />);
     fireEvent.change(screen.getByLabelText(/destination url/i), {
@@ -61,9 +61,7 @@ describe("App create page", () => {
   });
 
   it("shows a warning when a URL contains tokens or keys and snapshot is skipped", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({
+    replyToCreate({
           code: "Tok1234",
           short_url: "http://localhost:8000/Tok1234",
           target_url: "https://example.com/doc?api_key=secret",
@@ -72,10 +70,7 @@ describe("App create page", () => {
           warnings: [
             "URL contains sensitive query parameter 'api_key'. Receipts will not fetch or snapshot this link.",
           ],
-        }),
-        { status: 201, headers: { "Content-Type": "application/json" } },
-      ),
-    );
+        }, 201);
 
     render(<App />);
     fireEvent.change(screen.getByLabelText(/destination url/i), {

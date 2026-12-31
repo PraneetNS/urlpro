@@ -1,5 +1,6 @@
 """Owner controls for a link, and the access rules applied to each visit."""
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 from urllib.parse import parse_qs
@@ -10,11 +11,11 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.accounts import (
+    Scope,
     as_utc,
     authorize_owner,
     build_origin_check,
     extract_bearer_token,
-    load_link_or_404,
     optional_user,
     too_many_attempts,
 )
@@ -22,6 +23,7 @@ from app.analytics import Days, StatsResponse, build_stats, classify_visit
 from app.config import Settings
 from app.db import get_db
 from app.hot_cache import HotCache
+from app.links import check_target, link_url, load_link_or_404
 from app.models import Change, GateCode, Job, Link, LinkEdit, NetChange, RiskCheck, Snapshot, User
 from app.routing import (
     RoutingRequest,
@@ -40,7 +42,7 @@ from app.security import (
 )
 from app.throttle import Limit, client_subject, reserve_attempt
 from app.url_risk import assess_url_risk
-from app.validation import URLValidationError, detect_sensitive_url_reason, validate_target_url
+from app.validation import detect_sensitive_url_reason
 
 Availability = Literal["open", "disabled", "scheduled", "expired", "exhausted"]
 
@@ -94,6 +96,7 @@ class VariantItem(BaseModel):
 
 class ManagedLinkResponse(BaseModel):
     code: str
+    domain: str | None
     short_url: str
     target_url: str
     status: str
@@ -317,22 +320,29 @@ def load_link_edits(db: Session, link_id: int) -> list[LinkEdit]:
 def register_link_control_routes(app: FastAPI, cfg: Settings, cache: HotCache) -> None:
     check_origin = Depends(build_origin_check(cfg))
 
-    def owned_link(
-        code: str,
-        db: Annotated[Session, Depends(get_db)],
-        user: Annotated[User | None, Depends(optional_user)],
-        authorization: Annotated[str | None, Header()] = None,
-        x_owner_token: Annotated[str | None, Header()] = None,
-    ) -> Link:
-        link = load_link_or_404(db, code)
-        authorize_owner(link, token=extract_bearer_token(authorization, x_owner_token), user=user)
-        if link.status == "deleted":
-            raise HTTPException(
-                status_code=status.HTTP_410_GONE, detail="This link has been deleted."
-            )
-        return link
+    def owned_by(scope: Scope) -> Callable[..., Link]:
+        def owned_link(
+            code: str,
+            db: Annotated[Session, Depends(get_db)],
+            user: Annotated[User | None, Depends(optional_user(scope))],
+            domain: str | None = None,
+            authorization: Annotated[str | None, Header()] = None,
+            x_owner_token: Annotated[str | None, Header()] = None,
+        ) -> Link:
+            link = load_link_or_404(db, code, domain)
+            token = extract_bearer_token(authorization, x_owner_token)
+            authorize_owner(link, token=token, user=user)
+            if link.status == "deleted":
+                raise HTTPException(
+                    status_code=status.HTTP_410_GONE, detail="This link has been deleted."
+                )
+            return link
 
-    OwnedLink = Annotated[Link, Depends(owned_link)]
+        return owned_link
+
+    OwnedLink = Annotated[Link, Depends(owned_by("links:write"))]
+    ReadableLink = Annotated[Link, Depends(owned_by("links:read"))]
+    LinkWithStats = Annotated[Link, Depends(owned_by("stats:read"))]
 
     def lock(db: Session, link: Link) -> Link:
         """Take this link for one owner change at a time.
@@ -361,16 +371,6 @@ def register_link_control_routes(app: FastAPI, cfg: Settings, cache: HotCache) -
             )
         return locked
 
-    def check_url(url: str) -> str:
-        try:
-            return validate_target_url(
-                url,
-                own_domains=cfg.own_domain_set,
-                blocked_shorteners=cfg.blocked_shortener_set,
-            )
-        except URLValidationError as exc:
-            raise _unprocessable(str(exc)) from exc
-
     def count_new_destination(db: Session, link: Link) -> None:
         """Every new destination makes the worker fetch a page, so they are limited per link."""
         retry_after = reserve_attempt(db, [Limit("edit_link", str(link.id), 30, 3600)])
@@ -397,7 +397,8 @@ def register_link_control_routes(app: FastAPI, cfg: Settings, cache: HotCache) -
         urls = {c.id: c.target_url for c in (link, *load_children(db, link.id))}
         return ManagedLinkResponse(
             code=link.code,
-            short_url=f"{cfg.base_url.rstrip('/')}/{link.code}",
+            domain=link.host,
+            short_url=link_url(cfg, link),
             target_url=link.target_url,
             status=link.status,
             availability=link_availability(link, datetime.now(UTC)),
@@ -433,13 +434,13 @@ def register_link_control_routes(app: FastAPI, cfg: Settings, cache: HotCache) -
 
     @app.get("/api/links/{code}/manage", response_model=ManagedLinkResponse, tags=["owner"])
     def manage_link(
-        link: OwnedLink, db: Annotated[Session, Depends(get_db)]
+        link: ReadableLink, db: Annotated[Session, Depends(get_db)]
     ) -> ManagedLinkResponse:
         return describe(db, link)
 
     @app.get("/api/links/{code}/stats", response_model=StatsResponse, tags=["owner"])
     def link_stats(
-        link: OwnedLink, db: Annotated[Session, Depends(get_db)], days: Days = 30
+        link: LinkWithStats, db: Annotated[Session, Depends(get_db)], days: Days = 30
     ) -> StatsResponse:
         return build_stats(db, link, days, enabled=cache.enabled)
 
@@ -460,7 +461,7 @@ def register_link_control_routes(app: FastAPI, cfg: Settings, cache: HotCache) -
 
         new_url: str | None = None
         if "target_url" in sent:
-            new_url = check_url(payload.target_url or "")
+            new_url = check_target(cfg, db, payload.target_url or "")
             if new_url != link.target_url:
                 count_new_destination(db, link)
         if "redirect_type" in sent and payload.redirect_type is None:
@@ -496,7 +497,7 @@ def register_link_control_routes(app: FastAPI, cfg: Settings, cache: HotCache) -
                 "Browsers may remember a 301 and skip later warnings, edits and disabling."
             )
         db.commit()
-        cache.purge(link.code)
+        cache.purge(link.key)
         return describe(db, link, warnings)
 
     @app.put(
@@ -511,7 +512,7 @@ def register_link_control_routes(app: FastAPI, cfg: Settings, cache: HotCache) -
         db: Annotated[Session, Depends(get_db)],
     ) -> ManagedLinkResponse:
         for item in (*payload.rules, *payload.variants):
-            item.url = check_url(item.url)
+            item.url = check_target(cfg, db, item.url)
         active = [c for c in load_children(db, link.id) if c.status != "deleted"]
         known = {c.target_url for c in (link, *active)}
         for _url in {i.url for i in (*payload.rules, *payload.variants)} - known:
@@ -522,7 +523,7 @@ def register_link_control_routes(app: FastAPI, cfg: Settings, cache: HotCache) -
         replace_routing(db, link, payload, datetime.now(UTC))
         _check_permanent_allowed(db, link)
         db.commit()
-        cache.purge(link.code)
+        cache.purge(link.key)
         warnings = []
         if any(r.country for r in payload.rules) and not get_geoip(cfg.geoip_db_path).available:
             warnings.append(
@@ -542,7 +543,7 @@ def register_link_control_routes(app: FastAPI, cfg: Settings, cache: HotCache) -
         if link.disabled_at is None:
             link.disabled_at = datetime.now(UTC)
             db.commit()
-        cache.purge(link.code)
+        cache.purge(link.key)
         return describe(db, link)
 
     @app.post(
@@ -556,7 +557,7 @@ def register_link_control_routes(app: FastAPI, cfg: Settings, cache: HotCache) -
     ) -> ManagedLinkResponse:
         link.disabled_at = None
         db.commit()
-        cache.purge(link.code)
+        cache.purge(link.key)
         return describe(db, link)
 
     @app.post(

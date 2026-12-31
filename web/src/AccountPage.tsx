@@ -1,9 +1,10 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
-import { api, ApiError, errorMessage } from "./api";
+import { api, ApiError, errorMessage, linkPage } from "./api";
 import { parseCode } from "./format";
 
 interface OwnedLink {
   code: string;
+  domain: string | null;
   short_url: string;
   target_url: string;
   status: string;
@@ -69,7 +70,9 @@ export function AccountPage() {
       {!loading && !email && <SignInForm onSignedIn={load} />}
       {email && (
         <>
-          <p className="rcpt-meta">Signed in as {email}</p>
+          <p className="rcpt-meta">
+            Signed in as {email} · <a href="/developer">Domains, API tokens and webhooks</a>
+          </p>
           <ClaimForm onClaimed={load} />
           <section aria-label="Your links">
             <h1 className="rcpt-title">Your links ({links.length})</h1>
@@ -79,7 +82,7 @@ export function AccountPage() {
               </p>
             )}
             {links.map((link) => (
-              <article key={link.code} className="rcpt-card">
+              <article key={link.short_url} className="rcpt-card">
                 <div className="rcpt-header rcpt-tight">
                   <a href={link.short_url}>{link.short_url}</a>
                   {(link.disabled || link.status !== "active") && (
@@ -90,10 +93,10 @@ export function AccountPage() {
                 </div>
                 <p className="rcpt-url">{link.target_url}</p>
                 <div className="rcpt-actions">
-                  <a href={`/manage/${link.code}`} className="rcpt-btn">
+                  <a href={linkPage("manage", link.code, link.domain)} className="rcpt-btn">
                     Manage
                   </a>
-                  <a href={`/${link.code}+`} className="rcpt-btn">
+                  <a href={linkPage("receipt", link.code, link.domain)} className="rcpt-btn">
                     View receipt
                   </a>
                 </div>

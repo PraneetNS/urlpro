@@ -1,16 +1,18 @@
 import hmac
+import io
 import logging
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
+import segno
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
 
@@ -19,15 +21,21 @@ from app.accounts import (
     authorize_owner,
     build_origin_check,
     extract_bearer_token,
-    load_link_or_404,
     optional_user,
     register_account_routes,
 )
 from app.alerts import AlertNotifier
-from app.analytics import describe_click
+from app.analytics import QR_SOURCE, describe_click
 from app.config import Settings, get_settings
 from app.db import check_db_connection, get_db
+from app.developer import (
+    TxtLookup,
+    lookup_txt,
+    queue_flagged,
+    register_developer_routes,
+)
 from app.hot_cache import CachedRedirect, HotCache, Lookup
+from app.idempotency import claim_key
 from app.link_controls import (
     Availability,
     LinkEditItem,
@@ -40,6 +48,10 @@ from app.link_controls import (
     read_gate_secret,
     register_link_control_routes,
     take_click,
+)
+from app.links import RESERVED_CODES, custom_host, link_url, load_link_or_404, preview_url
+from app.links import (
+    create_link as create_new_link,
 )
 from app.logging_utils import configure_structured_logging
 from app.models import Change, Job, Link, NetChange, Report, RiskCheck, Snapshot, User
@@ -66,19 +78,13 @@ from app.routing import (
 )
 from app.security import (
     generate_code,
-    generate_owner_token,
-    hash_owner_token,
+    hash_token,
 )
 from app.throttle import refund_attempt, reserve_attempt
-from app.url_risk import assess_url_risk
-from app.validation import URLValidationError, detect_sensitive_url_reason, validate_target_url
 
 configure_structured_logging("api")
 logger = logging.getLogger("receipts.api")
 
-MAX_CODE_GENERATION_ATTEMPTS = 8
-# Web app pages that a random code could otherwise collide with.
-RESERVED_CODES = frozenset({"account", "privacy", "removal"})
 PERMANENT_REDIRECT_MAX_AGE = 24 * 60 * 60
 
 _UNAVAILABLE_PAGES: dict[str, tuple[str, str, int]] = {
@@ -91,14 +97,18 @@ _UNAVAILABLE_PAGES: dict[str, tuple[str, str, int]] = {
 
 class CreateLinkRequest(BaseModel):
     url: str
+    slug: str | None = None
+    domain: str | None = None
 
 
 class CreateLinkResponse(BaseModel):
     code: str
     short_url: str
     target_url: str
-    owner_token: str
+    # Shown once: repeating a request with the same Idempotency-Key does not return it again.
+    owner_token: str | None
     claimed: bool = False
+    replayed: bool = False
     snapshot_skipped: bool = False
     warnings: list[str] = []
 
@@ -304,6 +314,11 @@ def _load_latest_risk(db: Session, link: Link) -> RiskCheck | None:
     ).scalar_one_or_none()
 
 
+def qr_query(request: Request) -> str:
+    """Keep the QR marker when a visit continues through a form."""
+    return f"?s={QR_SOURCE}" if request.query_params.get("s") == QR_SOURCE else ""
+
+
 def describe_routes(db: Session, link: Link, children: list[Link]) -> list[RouteItem]:
     by_id = {c.id: c for c in (link, *children)}
     shown = [
@@ -335,6 +350,7 @@ def create_app(
     admin_rate_limiter: InMemoryRateLimiter | None = None,
     alert_notifier: AlertNotifier | None = None,
     hot_cache: HotCache | None = None,
+    txt_lookup: TxtLookup = lookup_txt,
 ) -> FastAPI:
     cfg = settings or get_settings()
     cfg.validate_production_config()
@@ -365,6 +381,17 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def serve_only_links_on_custom_domains(request: Request, call_next):
+        """A custom domain answers for its short links and nothing else."""
+        host = custom_host(cfg, request.url.hostname)
+        request.state.link_host = host
+        if host is not None:
+            code = request.url.path.removeprefix("/")
+            if not code or "/" in code or code.partition(".")[0].lower() in RESERVED_CODES:
+                return JSONResponse({"detail": "Not found."}, status_code=404)
+        return await call_next(request)
 
     @app.middleware("http")
     async def structured_request_logging(request: Request, call_next):
@@ -443,6 +470,7 @@ def create_app(
 
     register_account_routes(app, cfg)
     register_link_control_routes(app, cfg, cache)
+    register_developer_routes(app, cfg, code_generator=code_generator, txt_lookup=txt_lookup)
 
     @app.get("/api/info", response_model=PublicInfoResponse, tags=["system"])
     def public_info() -> PublicInfoResponse:
@@ -461,7 +489,8 @@ def create_app(
         payload: CreateLinkRequest,
         request: Request,
         db: Annotated[Session, Depends(get_db)],
-        user: Annotated[User | None, Depends(optional_user)],
+        user: Annotated[User | None, Depends(optional_user("links:write"))],
+        idempotency_key: Annotated[str | None, Header()] = None,
     ) -> CreateLinkResponse:
         client_ip = get_client_ip(request, cfg.trusted_proxy_list)
         allowed, retry_after = limiter.check(client_ip)
@@ -472,84 +501,40 @@ def create_app(
                 headers={"Retry-After": str(retry_after)},
             )
 
-        try:
-            target_url = validate_target_url(
-                payload.url,
-                own_domains=cfg.own_domain_set,
-                blocked_shorteners=cfg.blocked_shortener_set,
+        record = None
+        if idempotency_key is not None:
+            owner = f"user:{user.id}" if user is not None else f"ip:{hash_token(client_ip)}"
+            record, earlier = claim_key(
+                db, scope=owner, key=idempotency_key, endpoint="create", payload=payload
             )
-        except URLValidationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=str(exc),
-            ) from exc
+            if record is None:
+                db.rollback()
+                return CreateLinkResponse.model_validate(earlier)
 
-        skip_reason = detect_sensitive_url_reason(target_url)
-        warnings: list[str] = []
-        if skip_reason is not None:
-            warnings.append(f"{skip_reason} Receipts will not fetch or snapshot this link.")
-
-        owner_token = generate_owner_token()
-        owner_token_hash = hash_owner_token(owner_token)
-        url_risk = assess_url_risk(target_url)
-
-        created_link: Link | None = None
-        for _ in range(MAX_CODE_GENERATION_ATTEMPTS):
-            code = code_generator()
-            if code.lower() in RESERVED_CODES:
-                continue
-            candidate = Link(
-                code=code,
-                target_url=target_url,
-                status="active",
-                owner_token_hash=owner_token_hash,
-                snapshot_skip_reason=skip_reason,
-                owner_id=user.id if user is not None else None,
-            )
-            try:
-                with db.begin_nested():
-                    db.add(candidate)
-                    db.flush()
-                    db.add(
-                        RiskCheck(
-                            link_id=candidate.id,
-                            level=url_risk.level,
-                            reasons=url_risk.reasons,
-                        )
-                    )
-                    if skip_reason is None:
-                        db.add(
-                            Job(
-                                type="initial_snapshot",
-                                link_id=candidate.id,
-                                status="pending",
-                                attempts=0,
-                            )
-                        )
-                    db.flush()
-                db.commit()
-                created_link = candidate
-                break
-            except IntegrityError:
-                continue
-
-        if created_link is None:
-            db.rollback()
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Could not allocate a unique short code. Please retry.",
-            )
-
-        base = cfg.base_url.rstrip("/")
-        return CreateLinkResponse(
-            code=created_link.code,
-            short_url=f"{base}/{created_link.code}",
-            target_url=created_link.target_url,
-            owner_token=owner_token,
-            claimed=user is not None,
-            snapshot_skipped=skip_reason is not None,
-            warnings=warnings,
+        new = create_new_link(
+            db,
+            cfg,
+            url=payload.url,
+            user=user,
+            code_generator=code_generator,
+            slug=payload.slug,
+            domain=payload.domain,
         )
+        response = CreateLinkResponse(
+            code=new.link.code,
+            short_url=link_url(cfg, new.link),
+            target_url=new.link.target_url,
+            owner_token=new.owner_token,
+            claimed=user is not None,
+            snapshot_skipped=new.link.snapshot_skip_reason is not None,
+            warnings=new.warnings,
+        )
+        if record is not None:
+            record.response = response.model_copy(
+                update={"owner_token": None, "replayed": True}
+            ).model_dump(mode="json")
+        db.commit()
+        return response
 
     @app.get(
         "/api/links/{code}",
@@ -559,8 +544,9 @@ def create_app(
     def get_link_preview(
         code: str,
         db: Annotated[Session, Depends(get_db)],
+        domain: str | None = None,
     ) -> LinkPreviewResponse:
-        link = load_link_or_404(db, code)
+        link = load_link_or_404(db, code, domain)
         if link.status == "deleted":
             raise HTTPException(
                 status_code=status.HTTP_410_GONE,
@@ -624,9 +610,7 @@ def create_app(
                 or link.has_routing
             )
             # Visits to a link with rules must go through them, so they are checked and counted.
-            continue_url = (
-                f"{cfg.base_url.rstrip('/')}/{link.code}" if has_rules else link.target_url
-            )
+            continue_url = link_url(cfg, link) if has_rules else link.target_url
 
         return LinkPreviewResponse(
             code=link.code,
@@ -692,6 +676,33 @@ def create_app(
             ],
         )
 
+    @app.get("/api/links/{code}/qr.svg", tags=["links"])
+    def link_qr_code(
+        code: str, db: Annotated[Session, Depends(get_db)], domain: str | None = None
+    ) -> Response:
+        link = load_link_or_404(db, code, domain)
+        if link.status in {"deleted", "blocked"}:
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE, detail="This link is no longer available."
+            )
+        if link.redirect_type == status.HTTP_301_MOVED_PERMANENTLY:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A printed code should stay editable. Switch this link to 302 first.",
+            )
+        image = io.BytesIO()
+        segno.make(f"{link_url(cfg, link)}?s={QR_SOURCE}", error="m").save(
+            image, kind="svg", scale=8, border=4, light="#ffffff", xmldecl=False
+        )
+        return Response(
+            image.getvalue(),
+            media_type="image/svg+xml",
+            headers={
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+                "X-Robots-Tag": "noindex",
+            },
+        )
+
     @app.post(
         "/api/links/{code}/report",
         response_model=CreateReportResponse,
@@ -703,6 +714,7 @@ def create_app(
         payload: CreateReportRequest,
         request: Request,
         db: Annotated[Session, Depends(get_db)],
+        domain: str | None = None,
     ) -> CreateReportResponse:
         client_ip = get_client_ip(request, cfg.trusted_proxy_list)
         allowed, retry_after = rep_limiter.check(f"report:{client_ip}")
@@ -720,7 +732,7 @@ def create_app(
                 detail="Reason must be between 1 and 500 characters.",
             )
 
-        link = load_link_or_404(db, code)
+        link = load_link_or_404(db, code, domain)
 
         if payload.change_id is not None:
             family = [link.id, *(c.id for c in load_children(db, link.id))]
@@ -759,7 +771,8 @@ def create_app(
     def delete_link(
         code: str,
         db: Annotated[Session, Depends(get_db)],
-        user: Annotated[User | None, Depends(optional_user)],
+        user: Annotated[User | None, Depends(optional_user("links:write"))],
+        domain: str | None = None,
         authorization: Annotated[str | None, Header()] = None,
         x_owner_token: Annotated[str | None, Header()] = None,
     ) -> DeleteLinkResponse:
@@ -770,14 +783,14 @@ def create_app(
                 detail="Owner token or sign-in required.",
             )
 
-        link = load_link_or_404(db, code)
+        link = load_link_or_404(db, code, domain)
         authorize_owner(link, token=token, user=user)
 
         if link.status != "deleted":
             link.status = "deleted"
             set_children_status(db, link, "deleted")
             db.commit()
-        cache.purge(link.code)
+        cache.purge(link.key)
 
         return DeleteLinkResponse(code=link.code, status=link.status)
 
@@ -914,16 +927,18 @@ def create_app(
     def admin_block_link(
         code: str,
         db: Annotated[Session, Depends(get_db)],
+        domain: str | None = None,
     ) -> dict[str, str]:
-        link = load_link_or_404(db, code)
+        link = load_link_or_404(db, code, domain)
 
         link.status = "blocked"
         set_children_status(db, link, "blocked")
+        queue_flagged(db, link, reason="An administrator blocked this link.")
         link.next_check_at = None
         for rep in db.execute(select(Report).where(Report.link_id == link.id)).scalars().all():
             rep.resolved = True
         db.commit()
-        cache.purge(link.code)
+        cache.purge(link.key)
         return {"code": link.code, "status": link.status}
 
     @app.post(
@@ -956,7 +971,7 @@ def create_app(
         for rep in db.execute(select(Report).where(Report.change_id == change_id)).scalars().all():
             rep.resolved = True
         db.commit()
-        cache.purge(db.get_one(Link, change.link_id).code)
+        cache.purge(db.get_one(Link, change.link_id).key)
         return {"id": change.id, "dismissed": True}
 
     @app.post(
@@ -983,15 +998,17 @@ def create_app(
         db: Annotated[Session, Depends(get_db)],
     ) -> Response:
         if code.endswith("+") and len(code) > 1:
-            web_base = cfg.web_base_url.rstrip("/")
+            host = request.state.link_host
+            suffix = f"?domain={host}" if host else ""
             return RedirectResponse(
-                url=f"{web_base}/{code}",
+                url=f"{cfg.web_base_url.rstrip('/')}/{code}{suffix}",
                 status_code=status.HTTP_302_FOUND,
                 headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store"},
             )
 
         # A cache hit answers without touching the database.
-        cached = cache.lookup(code)
+        host = request.state.link_host
+        cached = cache.lookup(f"{host}/{code}" if host else code)
         if cached.entry is not None:
             entry = cached.entry
             return count_click(
@@ -1001,12 +1018,12 @@ def create_app(
                 destination_id=entry.link_id,
             )
 
-        link = load_link_or_404(db, code)
+        link = load_link_or_404(db, code, request.state.link_host)
         refused = refuse_visit(link)
         if refused is not None:
             return refused
         if link.gate_type is not None:
-            return gate_page(code=link.code, gate_type=link.gate_type)
+            return gate_page(code=link.code, gate_type=link.gate_type, query=qr_query(request))
         if link.max_clicks is not None and is_automated_visit(request):
             # Shown instead of a redirect: a bot name must not be a way around the click cap.
             return count_click(
@@ -1014,7 +1031,7 @@ def create_app(
                     "Shared link",
                     "Open this link in a browser to continue.",
                     status_code=status.HTTP_200_OK,
-                    preview_url=f"{cfg.web_base_url.rstrip('/')}/{link.code}+",
+                    preview_url=preview_url(cfg, link),
                 ),
                 request,
                 link_id=link.id,
@@ -1035,7 +1052,7 @@ def create_app(
         secret: Annotated[str, Depends(read_gate_secret)],
         db: Annotated[Session, Depends(get_db)],
     ) -> Response:
-        link = load_link_or_404(db, code)
+        link = load_link_or_404(db, code, request.state.link_host)
         refused = refuse_visit(link)
         if refused is not None:
             return refused
@@ -1048,6 +1065,7 @@ def create_app(
             return gate_page(
                 code=link.code,
                 gate_type=link.gate_type,
+                query=qr_query(request),
                 error="Too many attempts. Try again later.",
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 headers={"Retry-After": str(retry_after)},
@@ -1057,6 +1075,7 @@ def create_app(
             return gate_page(
                 code=link.code,
                 gate_type=link.gate_type,
+                query=qr_query(request),
                 error="That did not match. Please try again.",
                 status_code=status.HTTP_403_FORBIDDEN,
             )
@@ -1078,7 +1097,7 @@ def create_app(
             title,
             message,
             status_code=status_code,
-            preview_url=f"{cfg.web_base_url.rstrip('/')}/{link.code}+",
+            preview_url=preview_url(cfg, link),
         )
 
     def refuse_visit(link: Link) -> Response | None:
@@ -1180,8 +1199,6 @@ def create_app(
         cached: Lookup | None,
     ) -> Response:
         """Answer an allowed visit: risk warning, then change notice, then the redirect."""
-        web_base = cfg.web_base_url.rstrip("/")
-
         # Priority 1: High-risk warning page takes priority over the change notice.
         latest_risk = _load_latest_risk(db, destination)
         if latest_risk is not None and latest_risk.level == "high":
@@ -1191,7 +1208,7 @@ def create_app(
                 level=latest_risk.level,
                 reasons=[str(r) for r in (latest_risk.reasons or [])],
                 checked_at=latest_risk.checked_at,
-                preview_url=f"{web_base}/{link.code}+",
+                preview_url=preview_url(cfg, link),
             )
             return HTMLResponse(
                 content=html_body,
@@ -1217,7 +1234,7 @@ def create_app(
                 target_url=destination.target_url,
                 title=latest_snap.title if latest_snap is not None else None,
                 changes=net_notice_changes,
-                preview_url=f"{web_base}/{link.code}+",
+                preview_url=preview_url(cfg, link),
             )
             return HTMLResponse(
                 content=html_body,
@@ -1234,7 +1251,7 @@ def create_app(
         )
         if not has_rules and cached is not None:
             cache.store(
-                link.code,
+                link.key,
                 CachedRedirect(link.id, link.target_url, link.redirect_type),
                 cached.generation,
             )

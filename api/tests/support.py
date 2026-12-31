@@ -25,7 +25,10 @@ class Env:
         )
         Base.metadata.create_all(engine)
         self.sf = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+        # What DNS would answer, by record name.
+        self.txt: dict[str, list[str]] = {}
         self.app = create_app(
+            txt_lookup=lambda name: self.txt.get(name, []),
             settings=Settings(
                 base_url="https://rcpt.example",
                 web_base_url="https://app.rcpt.example",
@@ -33,7 +36,7 @@ class Env:
                 rate_limit_create_requests=1000,
                 admin_token="admin-secret",
                 **settings,
-            )
+            ),
         )
 
         def _db() -> Generator[Session, None, None]:
@@ -43,8 +46,8 @@ class Env:
         self.app.dependency_overrides[get_db] = _db
         self.client = self.browser()
 
-    def browser(self) -> TestClient:
-        return TestClient(self.app, base_url="https://rcpt.example", follow_redirects=False)
+    def browser(self, base_url: str = "https://rcpt.example") -> TestClient:
+        return TestClient(self.app, base_url=base_url, follow_redirects=False)
 
     def create(self, client: TestClient | None = None, **controls) -> tuple[str, dict[str, str]]:
         body = (client or self.client).post("/api/links", json={"url": URL}).json()

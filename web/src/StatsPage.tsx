@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, errorMessage, recallOwnerToken } from "./api";
+import { api, errorMessage, linkApi, linkPage, recallOwnerToken } from "./api";
 
 interface ValueItem {
   value: string;
@@ -53,7 +53,7 @@ export function StatsPage({ code }: { code: string }) {
 
   useEffect(() => {
     let current = true;
-    api<Stats>(`/api/links/${encodeURIComponent(code)}/stats?days=${days}`, {
+    api<Stats>(linkApi(code, "/stats", { days: String(days) }), {
       ownerToken: recallOwnerToken(code),
     }).then(
       (data) => {
@@ -75,14 +75,14 @@ export function StatsPage({ code }: { code: string }) {
         <a href="/" className="rcpt-brand">
           Receipts
         </a>
-        <a href={`/manage/${code}`} className="rcpt-btn">
+        <a href={linkPage("manage", code)} className="rcpt-btn">
           Manage link
         </a>
       </header>
       <h1 className="rcpt-title">Clicks on /{code}</h1>
       {error && (
         <p role="alert" className="rcpt-error">
-          {error} <a href={`/manage/${code}`}>Open the manage page</a> to enter the owner token.
+          {error} <a href={linkPage("manage", code)}>Open the manage page</a> to enter the owner token.
         </p>
       )}
       <div className="rcpt-actions rcpt-ranges" role="group" aria-label="Time range">
