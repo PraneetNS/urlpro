@@ -1,4 +1,4 @@
-"""Initial Receipts schema.
+"""Initial ShortTrace schema.
 
 Revision ID: 0001_initial_schema
 Revises:

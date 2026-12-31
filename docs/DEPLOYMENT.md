@@ -1,6 +1,6 @@
-# Deploying Receipts
+# Deploying ShortTrace
 
-This sets up Receipts on one Linux server with Docker. Run all commands from the project folder.
+This sets up ShortTrace on one Linux server with Docker. Run all commands from the project folder.
 `./scripts/prod` is Docker Compose with the production file and your `.env.prod`.
 
 ## Before you start
@@ -27,8 +27,8 @@ Wait until `dig +short links.example.com` shows your server. Certificates need t
 ## 2. Settings
 
 ```bash
-git clone https://github.com/PraneetNS/urlpro.git receipts
-cd receipts
+git clone https://github.com/PraneetNS/urlpro.git shorttrace
+cd shorttrace
 cp .env.prod.example .env.prod
 chmod 600 .env.prod
 openssl rand -hex 24   # run twice: once for POSTGRES_PASSWORD, once for ADMIN_TOKEN
@@ -100,7 +100,7 @@ A backup on the same server is lost with the server, so do this before launch. C
 2. Set these in `.env.prod`:
 
    ```
-   BACKUP_OFFSITE_REMOTE=offsite:receipts-backups
+   BACKUP_OFFSITE_REMOTE=offsite:shorttrace-backups
    COMPOSE_PROFILES=offsite
    ```
 
@@ -109,7 +109,7 @@ A backup on the same server is lost with the server, so do this before launch. C
    ```bash
    ./scripts/prod up -d
    ./scripts/prod logs offsite
-   ./scripts/prod exec offsite rclone ls offsite:receipts-backups
+   ./scripts/prod exec offsite rclone ls offsite:shorttrace-backups
    ```
 
 New backups are copied within 15 minutes, and you get an alert if copying stops. Nothing is ever

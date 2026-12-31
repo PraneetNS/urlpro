@@ -60,7 +60,7 @@ def test_reserved_and_malformed_names_are_refused(ada: TestClient, slug: str) ->
 def test_domain_needs_proof_of_ownership(env: Env, ada: TestClient) -> None:
     item = ada.post("/api/domains", json={"hostname": f" {HOST.upper()}. "}).json()
     assert (item["hostname"], item["verified"]) == (HOST, False)
-    assert item["txt_name"] == f"_receipts.{HOST}"
+    assert item["txt_name"] == f"_shorttrace.{HOST}"
     assert ada.post("/api/links", json={"url": URL, "domain": HOST}).status_code == 422
 
     env.txt[item["txt_name"]] = ["something else"]

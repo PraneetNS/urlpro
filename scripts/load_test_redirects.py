@@ -106,7 +106,7 @@ async def run_load_test(url: str, rps: int, duration_seconds: int, concurrency: 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Load test Receipts GET /{code} redirects.")
+    parser = argparse.ArgumentParser(description="Load test ShortTrace GET /{code} redirects.")
     parser.add_argument("url", help="Full redirect URL to test, e.g. http://localhost/abc1234")
     parser.add_argument("--rps", type=int, default=100, help="Target requests per second")
     parser.add_argument("--duration", type=int, default=10, help="Test duration in seconds")

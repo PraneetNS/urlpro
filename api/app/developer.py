@@ -163,8 +163,8 @@ def register_developer_routes(
         return DomainItem(
             hostname=domain.hostname,
             verified=domain.verified_at is not None,
-            txt_name=f"_receipts.{domain.hostname}",
-            txt_value=f"receipts-verify={domain.verify_token}",
+            txt_name=f"_shorttrace.{domain.hostname}",
+            txt_value=f"shorttrace-verify={domain.verify_token}",
         )
 
     def own_domain(db: Session, user: User, hostname: str) -> Domain:

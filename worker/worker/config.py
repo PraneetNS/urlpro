@@ -9,6 +9,7 @@ _WEAK_SECRETS: frozenset[str] = frozenset(
     {
         "",
         "receipts",
+        "shorttrace",
         "postgres",
         "password",
         "admin",

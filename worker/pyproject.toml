@@ -1,7 +1,7 @@
 [project]
 name = "receipts-worker"
 version = "0.1.0"
-description = "Receipts background worker process"
+description = "ShortTrace background worker process"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastembed>=0.6.0",

@@ -16,7 +16,7 @@ function serve(status = 200) {
     calls.push({ method, path, body: init?.body ? JSON.parse(String(init.body)) : undefined });
     const lists: Record<string, unknown> = {
       "/api/domains": [
-        { hostname: "go.example.com", verified: false, txt_name: "_receipts.go", txt_value: "v=1" },
+        { hostname: "go.example.com", verified: false, txt_name: "_shorttrace.go", txt_value: "v=1" },
       ],
       "/api/tokens": [],
       "/api/webhooks": [],
@@ -45,9 +45,9 @@ it("creates a token with the chosen scopes and shows it once", async () => {
 
 it("shows the DNS record to add and checks it", async () => {
   const calls = serve();
-  expect(await screen.findByText("_receipts.go")).toBeInTheDocument();
+  expect(await screen.findByText("_shorttrace.go")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Check go.example.com" }));
-  await screen.findByText("_receipts.go");
+  await screen.findByText("_shorttrace.go");
   expect(calls.some((c) => c.path === "/api/domains/go.example.com/verify")).toBe(true);
 });
 
