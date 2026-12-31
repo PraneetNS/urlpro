@@ -47,6 +47,7 @@ class Link(Base):
     status: Mapped[str] = mapped_column(String(16), server_default="active", nullable=False)
     next_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     owner_token_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    snapshot_skip_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class Snapshot(Base):
@@ -135,17 +136,27 @@ class Report(Base):
 class Job(Base):
     __tablename__ = "jobs"
     __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'running', 'completed', 'failed')",
+            name="ck_jobs_status",
+        ),
         Index("ix_jobs_run_at_locked_at", "locked_at", "run_at"),
+        Index("ix_jobs_status_run_at", "status", "run_at"),
         Index("ix_jobs_link_id", "link_id"),
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
     type: Mapped[str] = mapped_column(String(64), nullable=False)
     link_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
     )
+    status: Mapped[str] = mapped_column(String(16), server_default="pending", nullable=False)
     run_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=text("now()"), nullable=False
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     attempts: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -12,6 +12,7 @@ EXPECTED_TABLES: dict[str, set[str]] = {
         "status",
         "next_check_at",
         "owner_token_hash",
+        "snapshot_skip_reason",
     },
     "snapshots": {
         "id",
@@ -52,6 +53,7 @@ EXPECTED_TABLES: dict[str, set[str]] = {
         "id",
         "type",
         "link_id",
+        "status",
         "run_at",
         "attempts",
         "locked_at",
@@ -75,4 +77,4 @@ def test_alembic_has_single_head_revision() -> None:
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
     assert len(heads) == 1
-    assert heads[0] == "0002_add_deleted_link_status"
+    assert heads[0] == "0003_snapshot_skip_and_job_status"

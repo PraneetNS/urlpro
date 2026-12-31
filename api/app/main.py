@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.db import check_db_connection, get_db
-from app.models import Link
+from app.models import Job, Link
 from app.rate_limit import InMemoryRateLimiter, get_client_ip
 from app.security import (
     generate_code,
@@ -19,7 +19,7 @@ from app.security import (
     hash_owner_token,
     verify_owner_token,
 )
-from app.validation import URLValidationError, validate_target_url
+from app.validation import URLValidationError, detect_sensitive_url_reason, validate_target_url
 
 MAX_CODE_GENERATION_ATTEMPTS = 8
 
@@ -33,6 +33,8 @@ class CreateLinkResponse(BaseModel):
     short_url: str
     target_url: str
     owner_token: str
+    snapshot_skipped: bool = False
+    warnings: list[str] = []
 
 
 class DeleteLinkResponse(BaseModel):
@@ -121,6 +123,13 @@ def create_app(
                 detail=str(exc),
             ) from exc
 
+        skip_reason = detect_sensitive_url_reason(target_url)
+        warnings: list[str] = []
+        if skip_reason is not None:
+            warnings.append(
+                f"{skip_reason} Receipts will not fetch or snapshot this link."
+            )
+
         owner_token = generate_owner_token()
         owner_token_hash = hash_owner_token(owner_token)
 
@@ -132,11 +141,22 @@ def create_app(
                 target_url=target_url,
                 status="active",
                 owner_token_hash=owner_token_hash,
+                snapshot_skip_reason=skip_reason,
             )
             try:
                 with db.begin_nested():
                     db.add(candidate)
                     db.flush()
+                    if skip_reason is None:
+                        db.add(
+                            Job(
+                                type="initial_snapshot",
+                                link_id=candidate.id,
+                                status="pending",
+                                attempts=0,
+                            )
+                        )
+                        db.flush()
                 db.commit()
                 created_link = candidate
                 break
@@ -156,6 +176,8 @@ def create_app(
             short_url=f"{base}/{created_link.code}",
             target_url=created_link.target_url,
             owner_token=owner_token,
+            snapshot_skipped=skip_reason is not None,
+            warnings=warnings,
         )
 
     @app.delete(

@@ -12,7 +12,7 @@ from sqlalchemy.pool import StaticPool
 from app.config import Settings
 from app.db import get_db
 from app.main import create_app
-from app.models import Link
+from app.models import Job, Link
 from app.rate_limit import InMemoryRateLimiter, get_client_ip
 from app.security import CODE_ALPHABET, CODE_LENGTH, generate_code, hash_owner_token
 
@@ -29,6 +29,7 @@ def _make_test_client(
         poolclass=StaticPool,
     )
     Link.__table__.create(bind=engine)
+    Job.__table__.create(bind=engine)
     session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
     cfg = settings or Settings(
@@ -300,3 +301,48 @@ def test_redirect_does_not_capture_health_or_api_routes() -> None:
     # GET /api/links returns 405 Method Not Allowed (handled by /api/links, not /{code}).
     api_resp = client.get("/api/links")
     assert api_resp.status_code == 405
+
+
+def test_create_enqueues_initial_snapshot_job_in_same_transaction() -> None:
+    client, session_factory = _make_test_client()
+
+    resp = client.post("/api/links", json={"url": "https://example.com/public-article"})
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["snapshot_skipped"] is False
+    assert body["warnings"] == []
+
+    with session_factory() as db:
+        link = db.execute(select(Link).where(Link.code == body["code"])).scalar_one()
+        assert link.snapshot_skip_reason is None
+        jobs = db.execute(select(Job).where(Job.link_id == link.id)).scalars().all()
+        assert len(jobs) == 1
+        assert jobs[0].type == "initial_snapshot"
+        assert jobs[0].status == "pending"
+        assert jobs[0].attempts == 0
+
+
+@pytest.mark.parametrize(
+    "sensitive_url",
+    [
+        "https://example.com/doc?api_key=secret123456",
+        "https://example.com/callback?access_token=abc123",
+        "https://example.com/reset#token=my-secret-token",
+        "https://example.com/app?auth=ghp_1234567890abcdef123456",
+    ],
+)
+def test_sensitive_url_warns_records_reason_and_skips_snapshot_job(sensitive_url: str) -> None:
+    client, session_factory = _make_test_client()
+
+    resp = client.post("/api/links", json={"url": sensitive_url})
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["snapshot_skipped"] is True
+    assert len(body["warnings"]) == 1
+    assert "will not fetch or snapshot" in body["warnings"][0]
+
+    with session_factory() as db:
+        link = db.execute(select(Link).where(Link.code == body["code"])).scalar_one()
+        assert link.snapshot_skip_reason is not None
+        jobs = db.execute(select(Job).where(Job.link_id == link.id)).scalars().all()
+        assert jobs == []

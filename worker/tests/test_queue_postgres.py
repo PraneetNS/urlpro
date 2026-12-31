@@ -1,0 +1,234 @@
+"""Real PostgreSQL integration tests for FOR UPDATE SKIP LOCKED job claiming and snapshots."""
+
+from __future__ import annotations
+
+import os
+import threading
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
+
+from worker.fetcher import FetchBlockedError, FetchResult
+from worker.queue import ClaimedJob, claim_next_job, process_job
+
+
+@pytest.fixture
+def pg_engine() -> Engine:
+    db_url = os.environ.get("DATABASE_URL")
+    assert db_url, "DATABASE_URL must be set for PostgreSQL queue integration tests"
+    engine = create_engine(db_url, pool_size=6, max_overflow=4, pool_pre_ping=True)
+    with engine.begin() as conn:
+        conn.execute(text("TRUNCATE TABLE jobs, snapshots, links RESTART IDENTITY CASCADE"))
+    yield engine
+    engine.dispose()
+
+
+def _insert_link_and_job(
+    engine: Engine,
+    *,
+    code: str,
+    target_url: str = "https://example.com/page",
+    status: str = "active",
+    job_status: str = "pending",
+    attempts: int = 0,
+    locked_at: datetime | None = None,
+    run_at: datetime | None = None,
+) -> tuple[int, int]:
+    now = datetime.now(UTC)
+    with engine.begin() as conn:
+        link_id = conn.execute(
+            text(
+                """
+                INSERT INTO links (code, target_url, status, owner_token_hash)
+                VALUES (:code, :url, :status, 'hash')
+                RETURNING id
+                """
+            ),
+            {"code": code, "url": target_url, "status": status},
+        ).scalar_one()
+        job_id = conn.execute(
+            text(
+                """
+                INSERT INTO jobs (type, link_id, status, run_at, attempts, locked_at)
+                VALUES ('initial_snapshot', :link_id, :job_status, :run_at, :attempts, :locked_at)
+                RETURNING id
+                """
+            ),
+            {
+                "link_id": link_id,
+                "job_status": job_status,
+                "run_at": run_at or now,
+                "attempts": attempts,
+                "locked_at": locked_at,
+            },
+        ).scalar_one()
+    return int(link_id), int(job_id)
+
+
+def test_two_concurrent_workers_never_claim_the_same_job(pg_engine: Engine) -> None:
+    _insert_link_and_job(pg_engine, code="conc001")
+
+    barrier = threading.Barrier(2)
+    claimed: list[ClaimedJob | None] = [None, None]
+
+    def _worker(idx: int) -> None:
+        barrier.wait()
+        claimed[idx] = claim_next_job(pg_engine)
+
+    t1 = threading.Thread(target=_worker, args=(0,))
+    t2 = threading.Thread(target=_worker, args=(1,))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    non_none = [c for c in claimed if c is not None]
+    assert len(non_none) == 1
+
+    # Also verify draining multiple jobs across two concurrent workers has zero duplicates.
+    job_ids_created = {
+        _insert_link_and_job(pg_engine, code=f"batch0{i}")[1] for i in range(6)
+    }
+    worker_claims: list[list[int]] = [[], []]
+    barrier2 = threading.Barrier(2)
+
+    def _drain(idx: int) -> None:
+        barrier2.wait()
+        while True:
+            job = claim_next_job(pg_engine)
+            if job is None:
+                break
+            worker_claims[idx].append(job.id)
+
+    t3 = threading.Thread(target=_drain, args=(0,))
+    t4 = threading.Thread(target=_drain, args=(1,))
+    t3.start()
+    t4.start()
+    t3.join()
+    t4.join()
+
+    all_claimed = worker_claims[0] + worker_claims[1]
+    assert len(all_claimed) == len(set(all_claimed)) == 6
+    assert set(all_claimed) == job_ids_created
+
+
+def test_recovers_stale_lock(pg_engine: Engine) -> None:
+    now = datetime.now(UTC)
+    _link_id, job_id = _insert_link_and_job(
+        pg_engine,
+        code="stale01",
+        job_status="running",
+        attempts=1,
+        locked_at=now - timedelta(minutes=10),
+    )
+
+    claimed = claim_next_job(pg_engine, stale_lock_seconds=300, max_attempts=5, now=now)
+    assert claimed is not None
+    assert claimed.id == job_id
+    assert claimed.attempts == 2
+
+
+def test_retry_backoff_cap_and_failed_fetch_does_not_change_link_status(pg_engine: Engine) -> None:
+    now = datetime.now(UTC)
+    link_id, job_id = _insert_link_and_job(pg_engine, code="fail001", run_at=now)
+
+    def _failing_fetch(_url: str) -> FetchResult:
+        raise FetchBlockedError("Simulated blocked host")
+
+    # Attempt 1 -> rescheduled with 30s backoff.
+    job1 = claim_next_job(pg_engine, max_attempts=2, now=now)
+    assert job1 is not None
+    outcome1 = process_job(
+        pg_engine,
+        job1,
+        fetch_fn=_failing_fetch,
+        max_attempts=2,
+        base_backoff_seconds=30,
+        now=now,
+    )
+    assert outcome1 == "pending"
+
+    # Not claimable yet before backoff elapses.
+    assert claim_next_job(pg_engine, max_attempts=2, now=now + timedelta(seconds=10)) is None
+
+    # Attempt 2 after backoff -> reaches max_attempts=2 and transitions to 'failed'.
+    later = now + timedelta(seconds=35)
+    job2 = claim_next_job(pg_engine, max_attempts=2, now=later)
+    assert job2 is not None
+    outcome2 = process_job(
+        pg_engine,
+        job2,
+        fetch_fn=_failing_fetch,
+        max_attempts=2,
+        base_backoff_seconds=30,
+        now=later,
+    )
+    assert outcome2 == "failed"
+
+    # No longer claimable once capped.
+    assert claim_next_job(pg_engine, max_attempts=2, now=later + timedelta(hours=1)) is None
+
+    with pg_engine.connect() as conn:
+        link_status = conn.execute(
+            text("SELECT status FROM links WHERE id = :id"), {"id": link_id}
+        ).scalar_one()
+        job_row = conn.execute(
+            text("SELECT status, attempts, last_error FROM jobs WHERE id = :id"), {"id": job_id}
+        ).mappings().one()
+        snapshot_count = conn.execute(
+            text("SELECT count(*) FROM snapshots WHERE link_id = :id"), {"id": link_id}
+        ).scalar_one()
+
+    assert link_status == "active"
+    assert job_row["status"] == "failed"
+    assert job_row["attempts"] == 2
+    assert "Simulated blocked host" in job_row["last_error"]
+    assert snapshot_count == 0
+
+
+def test_successful_job_persists_snapshot_and_completes(pg_engine: Engine) -> None:
+    now = datetime.now(UTC)
+    link_id, job_id = _insert_link_and_job(pg_engine, code="snap001", run_at=now)
+
+    def _ok_fetch(url: str) -> FetchResult:
+        return FetchResult(
+            final_url=url,
+            http_status=200,
+            content_type="text/html",
+            text=(
+                "<html><head><title>Receipt Test</title></head>"
+                "<body><article><p>First paragraph of content.</p>"
+                "<p>Second paragraph of content.</p></article></body></html>"
+            ),
+            byte_length=140,
+        )
+
+    job = claim_next_job(pg_engine, now=now)
+    assert job is not None
+    outcome = process_job(pg_engine, job, fetch_fn=_ok_fetch, now=now)
+    assert outcome == "completed"
+
+    with pg_engine.connect() as conn:
+        snap = conn.execute(
+            text(
+                """
+                SELECT http_status, final_url, title, paragraphs, content_hash
+                FROM snapshots
+                WHERE link_id = :id
+                """
+            ),
+            {"id": link_id},
+        ).mappings().one()
+        job_status = conn.execute(
+            text("SELECT status FROM jobs WHERE id = :id"), {"id": job_id}
+        ).scalar_one()
+
+    assert job_status == "completed"
+    assert snap["http_status"] == 200
+    assert snap["final_url"] == "https://example.com/page"
+    assert snap["title"] == "Receipt Test"
+    assert isinstance(snap["paragraphs"], list)
+    assert len(snap["paragraphs"]) >= 1
+    assert len(snap["content_hash"]) == 64

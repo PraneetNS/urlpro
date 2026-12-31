@@ -63,19 +63,40 @@ jobs:
 
   worker:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: worker
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: receipts
+          POSTGRES_PASSWORD: receipts
+          POSTGRES_DB: receipts_worker_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U receipts -d receipts_worker_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: postgresql+psycopg://receipts:receipts@localhost:5432/receipts_worker_test
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - name: Install dependencies
+      - name: Run database migrations for worker integration tests
+        working-directory: api
+        run: |
+          uv sync --frozen
+          uv run alembic upgrade head
+      - name: Install worker dependencies
+        working-directory: worker
         run: uv sync --frozen
-      - name: Lint
+      - name: Lint worker
+        working-directory: worker
         run: uv run ruff check .
-      - name: Run tests
+      - name: Run worker unit and PostgreSQL concurrency tests
+        working-directory: worker
         run: uv run pytest -v
 
   web:

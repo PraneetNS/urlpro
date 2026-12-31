@@ -8,6 +8,9 @@ class WorkerSettings(BaseSettings):
 
     database_url: str = "postgresql+psycopg://receipts:receipts@localhost:5432/receipts"
     worker_poll_interval_seconds: float = 5.0
+    worker_stale_lock_seconds: int = 300
+    worker_max_attempts: int = 5
+    worker_base_backoff_seconds: int = 30
 
 
 @lru_cache

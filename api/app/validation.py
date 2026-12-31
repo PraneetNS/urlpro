@@ -1,8 +1,51 @@
 import ipaddress
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 MAX_URL_LENGTH = 2048
+
+_SENSITIVE_PARAM_NAMES = {
+    "token",
+    "access_token",
+    "id_token",
+    "refresh_token",
+    "auth_token",
+    "session",
+    "session_id",
+    "sessionid",
+    "sid",
+    "key",
+    "api_key",
+    "apikey",
+    "secret",
+    "client_secret",
+    "password",
+    "passwd",
+    "pwd",
+    "auth",
+    "sig",
+    "signature",
+    "jwt",
+    "bearer",
+    "reset_token",
+    "magic_token",
+    "invite_token",
+    "x-amz-signature",
+    "x-amz-credential",
+    "x-amz-security-token",
+    "x-goog-signature",
+    "x-goog-credential",
+}
+
+_SENSITIVE_VALUE_PREFIXES = (
+    "ghp_",
+    "gho_",
+    "github_pat_",
+    "sk-",
+    "akia",
+    "aiza",
+    "eyj",
+)
 
 _LOCAL_HOSTNAMES = {
     "localhost",
@@ -119,3 +162,25 @@ def validate_target_url(
         raise URLValidationError("Host must be a valid public domain name.")
 
     return url
+
+
+def detect_sensitive_url_reason(url: str) -> str | None:
+    """Return a human-readable reason if the URL carries tokens or keys, else None."""
+    parsed = urlsplit(url)
+
+    for source_name, raw_part in (("query", parsed.query), ("fragment", parsed.fragment)):
+        if not raw_part:
+            continue
+        for key, value in parse_qsl(raw_part, keep_blank_values=True):
+            key_lower = key.strip().lower()
+            if key_lower in _SENSITIVE_PARAM_NAMES or any(
+                marker in key_lower for marker in ("token", "secret", "apikey", "api_key", "passwd")
+            ):
+                return f"URL contains sensitive {source_name} parameter '{key}'."
+            val_lower = value.strip().lower()
+            if len(val_lower) >= 16 and any(
+                val_lower.startswith(prefix) for prefix in _SENSITIVE_VALUE_PREFIXES
+            ):
+                return f"URL contains a credential-like value in {source_name} parameter '{key}'."
+
+    return None

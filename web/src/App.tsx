@@ -5,6 +5,8 @@ interface CreatedLink {
   short_url: string;
   target_url: string;
   owner_token: string;
+  snapshot_skipped?: boolean;
+  warnings?: string[];
 }
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "http://localhost:8000";
@@ -171,6 +173,24 @@ export function App() {
               Save this owner token now. It is shown only once and is required to delete this link.
             </p>
           </div>
+
+          {result.warnings && result.warnings.length > 0 && (
+            <div
+              role="status"
+              style={{
+                padding: "0.65rem 0.85rem",
+                borderRadius: "6px",
+                backgroundColor: "#fffbeb",
+                border: "1px solid #fde68a",
+                color: "#92400e",
+                fontSize: "0.9rem",
+              }}
+            >
+              {result.warnings.map((warning) => (
+                <div key={warning}>{warning}</div>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
