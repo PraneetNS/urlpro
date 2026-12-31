@@ -1,0 +1,78 @@
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+
+from app.models import Base
+
+EXPECTED_TABLES: dict[str, set[str]] = {
+    "links": {
+        "id",
+        "code",
+        "target_url",
+        "created_at",
+        "status",
+        "next_check_at",
+        "owner_token_hash",
+    },
+    "snapshots": {
+        "id",
+        "link_id",
+        "fetched_at",
+        "http_status",
+        "final_url",
+        "title",
+        "paragraphs",
+        "content_hash",
+        "embeddings",
+    },
+    "changes": {
+        "id",
+        "link_id",
+        "from_snapshot",
+        "to_snapshot",
+        "kind",
+        "before_excerpt",
+        "after_excerpt",
+        "importance",
+        "confirmed",
+    },
+    "risk_checks": {
+        "id",
+        "link_id",
+        "level",
+        "reasons",
+        "checked_at",
+    },
+    "reports": {
+        "id",
+        "link_id",
+        "reason",
+        "created_at",
+        "resolved",
+    },
+    "jobs": {
+        "id",
+        "type",
+        "link_id",
+        "run_at",
+        "attempts",
+        "locked_at",
+        "last_error",
+    },
+}
+
+
+def test_models_define_all_spec_tables_and_columns() -> None:
+    assert set(Base.metadata.tables.keys()) == set(EXPECTED_TABLES.keys())
+    for table_name, expected_cols in EXPECTED_TABLES.items():
+        actual_cols = set(Base.metadata.tables[table_name].columns.keys())
+        assert expected_cols.issubset(actual_cols), (
+            f"Table {table_name} missing columns: {expected_cols - actual_cols}"
+        )
+
+
+def test_alembic_has_single_head_revision() -> None:
+    cfg = Config("alembic.ini")
+    script = ScriptDirectory.from_config(cfg)
+    heads = script.get_heads()
+    assert len(heads) == 1
+    assert heads[0] == "0001_initial_schema"

@@ -1,0 +1,50 @@
+import logging
+import signal
+import time
+from types import FrameType
+
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
+
+from worker.config import WorkerSettings, get_worker_settings
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger("receipts.worker")
+
+
+def check_database(engine: Engine) -> bool:
+    with engine.connect() as conn:
+        conn.execute(text("SELECT 1"))
+    return True
+
+
+def run_worker(settings: WorkerSettings | None = None, *, once: bool = False) -> None:
+    cfg = settings or get_worker_settings()
+    engine = create_engine(cfg.database_url, pool_pre_ping=True)
+    running = True
+
+    def _stop(_signum: int, _frame: FrameType | None) -> None:
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    logger.info("Receipts worker started (poll interval=%ss)", cfg.worker_poll_interval_seconds)
+
+    try:
+        while running:
+            check_database(engine)
+            if once:
+                break
+            time.sleep(cfg.worker_poll_interval_seconds)
+    finally:
+        engine.dispose()
+        logger.info("Receipts worker stopped")
+
+
+if __name__ == "__main__":
+    run_worker()
