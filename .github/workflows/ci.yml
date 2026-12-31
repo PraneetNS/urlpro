@@ -367,6 +367,7 @@ jobs:
             sleep 1
           done
           echo "Counted visits (expected 1000): ${total}"
+          docker compose -f docker-compose.prod.yml exec -T api test -d /geoip
           test "${total}" = "1000"
 
           docker compose -f docker-compose.prod.yml stop redis

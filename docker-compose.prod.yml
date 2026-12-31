@@ -57,13 +57,7 @@ services:
       context: ./api
     command: ["uv", "run", "--frozen", "--no-dev", "alembic", "upgrade", "head"]
     environment:
-      REDIS_URL: redis://redis:6379/0
-      EDGE_CACHE_SECONDS: ${EDGE_CACHE_SECONDS:-0}
-      EDGE_PURGE_URL: ${EDGE_PURGE_URL:-}
-      EDGE_PURGE_TOKEN: ${EDGE_PURGE_TOKEN:-}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
-    volumes:
-      - ./geoip:/geoip:ro
     depends_on:
       db:
         condition: service_healthy
@@ -92,6 +86,10 @@ services:
       ]
     environment:
       APP_ENV: production
+      REDIS_URL: redis://redis:6379/0
+      EDGE_CACHE_SECONDS: ${EDGE_CACHE_SECONDS:-0}
+      EDGE_PURGE_URL: ${EDGE_PURGE_URL:-}
+      EDGE_PURGE_TOKEN: ${EDGE_PURGE_TOKEN:-}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
       BASE_URL: ${BASE_URL:-https://${SITE_DOMAIN}}
       WEB_BASE_URL: ${WEB_BASE_URL:-https://${SITE_DOMAIN}}
@@ -110,6 +108,8 @@ services:
       REMOVAL_CONTACT_EMAIL: ${REMOVAL_CONTACT_EMAIL:?REMOVAL_CONTACT_EMAIL must be set}
       BOT_CONTACT_URL: ${BOT_CONTACT_URL:?BOT_CONTACT_URL must be set}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+    volumes:
+      - ./geoip:/geoip:ro
     depends_on:
       db:
         condition: service_healthy
