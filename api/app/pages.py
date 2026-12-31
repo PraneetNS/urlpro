@@ -95,3 +95,27 @@ def gate_page(
         status_code=status_code,
         headers={**PRIVATE_PAGE_HEADERS, **(headers or {})},
     )
+
+
+def preview_card(*, url: str, title: str, description: str | None, host: str) -> HTMLResponse:
+    """What chat apps read to draw a card. The real site is always named next to the text."""
+    text = f"{description} (opens {host})" if description else f"Opens {host}"
+    tags = {"og:type": "website", "og:url": url, "og:title": title, "og:description": text}
+    metas = "\n  ".join(
+        f'<meta property="{name}" content="{html.escape(value, quote=True)}" />'
+        for name, value in tags.items()
+    )
+    return HTMLResponse(
+        f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>{html.escape(title)}</title>
+  {metas}
+  <meta name="twitter:card" content="summary" />
+</head>
+<body><p>{html.escape(title)}</p><p>{html.escape(text)}</p></body>
+</html>""",
+        headers=PRIVATE_PAGE_HEADERS,
+    )

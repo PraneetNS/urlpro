@@ -28,6 +28,7 @@ from worker.fetcher import (
 from worker.risk import RiskAssessment, assess_risk
 from worker.robots import RobotsDecision, check_robots_txt
 from worker.schedule import CONFIRMATION_DELAY, compute_next_check_at, should_mark_dead
+from worker.threats import ThreatBlockedError, block_link, check_fetched
 from worker.webhooks import queue_event
 
 logger = logging.getLogger("receipts.worker.queue")
@@ -648,6 +649,8 @@ def _process_recheck_job(
         )
     except FetchSensitiveURLError as exc:
         return _skip_link_and_complete(engine, job, str(exc))
+    except ThreatBlockedError:
+        raise
     except Exception as exc:
         return _record_scheduled_failure(engine, job, now=now, error=str(exc))
 
@@ -903,6 +906,8 @@ def _process_confirm_change_job(
         )
     except FetchSensitiveURLError as exc:
         return _skip_link_and_complete(engine, job, str(exc))
+    except ThreatBlockedError:
+        raise
     except Exception as exc:
         return _record_scheduled_failure(
             engine, job, now=now, error=str(exc), retry_job_type="confirm_change"
@@ -1110,6 +1115,14 @@ def process_job(
             return _skip_link_and_complete(engine, job, target_sensitive)
 
         risk_assessor = risk_fn or assess_risk
+        raw_fetch = fetch_fn
+
+        def fetch_and_check(url: str) -> FetchResult:
+            result = raw_fetch(url)
+            check_fetched(engine, job.link_id, job.target_url, result)
+            return result
+
+        fetch_fn = fetch_and_check
 
         if job.type == "recheck":
             return _process_recheck_job(
@@ -1208,6 +1221,12 @@ def process_job(
                 run_at=compute_next_check_at(created_at, current_time),
             )
         return "completed"
+    except ThreatBlockedError as exc:
+        with engine.begin() as conn:
+            if not _complete_claimed_job_in_tx(conn, job):
+                return "lost_claim"
+            block_link(conn, job.link_id, reason=str(exc), now=current_time)
+        return "blocked"
     except FetchSensitiveURLError as exc:
         logger.info("Skipping snapshot for link %s: %s", job.link_id, exc)
         try:

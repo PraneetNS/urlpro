@@ -45,6 +45,11 @@ def classify_visit(request: Request) -> VisitKind:
     return "crawler" if _CRAWLER_AGENT_RE.search(agent) else "human"
 
 
+def wants_preview_card(request: Request) -> bool:
+    """True for apps that fetch a link to draw a card, not for browser prefetches."""
+    return _PREVIEW_AGENT_RE.search(request.headers.get("user-agent", "")) is not None
+
+
 def referrer_host(header: str | None) -> str | None:
     """Keep only the site name: full referrer URLs can carry private paths."""
     try:

@@ -61,6 +61,15 @@ claimed it, can manage it at `/manage/{code}`:
 
 There is no email service, so addresses are not verified and forgotten passwords cannot be reset.
 
+## Pages, cards and threat feeds
+
+- **Link pages** at `/p/{name}` list several of your short links. Edit them at `/pages`.
+- **Preview cards** set what chat apps show for a link. The site it opens is always named.
+- **Threat feeds** (`THREAT_FEEDS`) are copied into PostgreSQL on a schedule. A match refuses new
+  links and blocks existing ones. A failed or suspicious download keeps the last good copy.
+- **Open redirects** are refused when a link is created if the address gives them away, and blocked
+  at the next check if the page turns out to be one. An admin can undo a wrong block at `/admin`.
+
 ## Developer features
 
 Sign in and open `/developer` to manage these. API docs are at `/docs` on the API.

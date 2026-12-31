@@ -33,6 +33,9 @@ class WorkerSettings(BaseSettings):
     alert_webhook_url: str = ""
     base_url: str = "http://localhost:8000"
     click_event_retention_days: int = 90
+    # "name=https://..." pairs separated by spaces. Empty turns threat feeds off.
+    threat_feeds: str = ""
+    threat_feed_interval_minutes: int = 60
     redis_url: str = ""
     # Only turn edge caching on together with a purge endpoint (Cloudflare's format).
     edge_cache_seconds: int = 0

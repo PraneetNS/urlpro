@@ -2,6 +2,7 @@ import logging
 import os
 import signal
 import time
+from datetime import timedelta
 from types import FrameType
 
 from sqlalchemy import create_engine, text
@@ -12,6 +13,7 @@ from worker.config import WorkerSettings, get_worker_settings
 from worker.hot_cache import CachePurger
 from worker.logging_utils import configure_structured_logging
 from worker.queue import claim_next_job, process_job
+from worker.threats import parse_feeds_setting, update_due_feeds
 
 configure_structured_logging("worker")
 logger = logging.getLogger("receipts.worker")
@@ -37,6 +39,8 @@ def run_worker(
     alerts = AlertNotifier(cfg.alert_webhook_url, service="worker")
     engine = create_engine(cfg.database_url, pool_pre_ping=True)
     purger = CachePurger(cfg, alerts)
+    feeds = parse_feeds_setting(cfg.threat_feeds)
+    next_feed_check = 0.0
     running = True
     iterations = 0
 
@@ -56,6 +60,17 @@ def run_worker(
                 check_database(engine)
                 if once:
                     break
+                if time.monotonic() >= next_feed_check:
+                    next_feed_check = time.monotonic() + 60
+                    blocked, errors = update_due_feeds(
+                        engine,
+                        feeds,
+                        interval=timedelta(minutes=cfg.threat_feed_interval_minutes),
+                    )
+                    for link_id in blocked:
+                        purger.purge_link(engine, link_id)
+                    if errors:
+                        alerts.notify("threat_feed_failed", " ".join(errors))
                 job = claim_next_job(
                     engine,
                     stale_lock_seconds=cfg.worker_stale_lock_seconds,

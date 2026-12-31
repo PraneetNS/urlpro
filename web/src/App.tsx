@@ -4,6 +4,7 @@ import { AdminPage } from "./AdminPage";
 import { api, API_BASE_URL, linkPage, rememberOwnerToken } from "./api";
 import { DeveloperPage } from "./DeveloperPage";
 import { ManagePage } from "./ManagePage";
+import { PagesPage } from "./PagesPage";
 import { PreviewPage } from "./PreviewPage";
 import { PrivacyPage } from "./PrivacyPage";
 import { StatsPage } from "./StatsPage";
@@ -37,6 +38,9 @@ export function App() {
   }
   if (path === "/developer" || path === "/developer/") {
     return <DeveloperPage />;
+  }
+  if (path === "/pages" || path === "/pages/") {
+    return <PagesPage />;
   }
   const manageMatch = /^\/manage\/([A-Za-z0-9_-]+)\/?$/.exec(path);
   if (manageMatch) {

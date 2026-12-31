@@ -17,6 +17,8 @@ export interface ManagedLink extends Routing {
   gate_type: "password" | "code" | null;
   unused_gate_codes: number;
   claimed: boolean;
+  card_title: string | null;
+  card_description: string | null;
   edits: { old_url: string | null; new_url: string | null; edited_at: string }[];
   warnings: string[];
 }
@@ -225,6 +227,12 @@ export function ManagePage({ code }: { code: string }) {
             onCreateCodes={createCodes}
           />
 
+          <CardForm
+            key={`${link.card_title}|${link.card_description}`}
+            link={link}
+            onSave={(body) => patch(body, "Preview card saved.")}
+          />
+
           {link.redirect_type === 302 && link.status !== "blocked" && (
             <section className="rcpt-card" aria-label="QR code">
               <h2 className="rcpt-title">QR code</h2>
@@ -427,6 +435,56 @@ function RulesForm({
         disabled={JSON.stringify(values) === JSON.stringify(initial)}
       >
         Save rules
+      </button>
+    </form>
+  );
+}
+
+function CardForm({
+  link,
+  onSave,
+}: {
+  link: ManagedLink;
+  onSave: (body: Record<string, unknown>) => Promise<boolean>;
+}) {
+  const [title, setTitle] = useState(link.card_title ?? "");
+  const [description, setDescription] = useState(link.card_description ?? "");
+  return (
+    <form
+      className="rcpt-card rcpt-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void onSave({
+          card_title: title.trim() || null,
+          card_description: description.trim() || null,
+        });
+      }}
+    >
+      <h2 className="rcpt-title">Preview card</h2>
+      <p className="rcpt-meta">
+        What chat apps show when someone shares this link. Leave the title empty to use the
+        page&apos;s own card. The site it opens is always named.
+      </p>
+      <label>
+        Card title
+        <input
+          className="rcpt-input"
+          maxLength={120}
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+        />
+      </label>
+      <label>
+        Card text
+        <input
+          className="rcpt-input"
+          maxLength={300}
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+        />
+      </label>
+      <button type="submit" className="rcpt-btn">
+        Save card
       </button>
     </form>
   );

@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.models import Domain, Job, Link, RiskCheck, User
 from app.security import generate_owner_token, hash_owner_token
+from app.threats import find_threat, open_redirect_target
 from app.url_risk import assess_url_risk
 from app.validation import URLValidationError, detect_sensitive_url_reason, validate_target_url
 
@@ -35,6 +36,7 @@ RESERVED_CODES = frozenset(
         "login",
         "manage",
         "openapi",
+        "pages",
         "privacy",
         "redoc",
         "removal",
@@ -103,6 +105,13 @@ def check_target(cfg: Settings, db: Session, url: str) -> str:
             ).first()
         ):
             raise URLValidationError("Links to our own domain are not allowed.")
+        redirect_to = open_redirect_target(target)
+        if redirect_to is not None:
+            raise URLValidationError(
+                f"This address only redirects to {redirect_to}. Shorten the final address instead."
+            )
+        if find_threat(db, target) is not None:
+            raise URLValidationError("This address is on a threat list and cannot be shortened.")
     except URLValidationError as exc:
         raise _unprocessable(str(exc)) from exc
     return target
@@ -110,6 +119,13 @@ def check_target(cfg: Settings, db: Session, url: str) -> str:
 
 def _unprocessable(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detail)
+
+
+def check_slug(slug: str) -> None:
+    if not _SLUG_RE.match(slug):
+        raise _unprocessable("A name needs 3 to 32 letters, digits, hyphens or underscores.")
+    if slug.lower() in RESERVED_CODES:
+        raise _unprocessable("This name is reserved.")
 
 
 @dataclass(frozen=True)
@@ -138,12 +154,7 @@ def create_link(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Sign in to choose your own link name.",
             )
-        if not _SLUG_RE.match(slug):
-            raise _unprocessable(
-                "A link name needs 3 to 32 letters, digits, hyphens or underscores."
-            )
-        if slug.lower() in RESERVED_CODES:
-            raise _unprocessable("This link name is reserved.")
+        check_slug(slug)
 
     skip_reason = detect_sensitive_url_reason(target_url)
     risk = assess_url_risk(target_url)

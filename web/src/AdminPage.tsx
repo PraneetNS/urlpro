@@ -37,6 +37,7 @@ export function AdminPage() {
   const [reports, setReports] = useState<AdminReport[]>([]);
   const [metrics, setMetrics] = useState<AdminMetrics | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [unblockCode, setUnblockCode] = useState("");
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -168,6 +169,31 @@ export function AdminPage() {
               </div>
             </section>
           )}
+          <form
+            className="rcpt-card rcpt-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void runAction(
+                `/api/admin/links/${encodeURIComponent(unblockCode.trim())}/unblock`,
+              ).then(() => setUnblockCode(""));
+            }}
+          >
+            <label>
+              Unblock a link by its code
+              <input
+                className="rcpt-input"
+                required
+                value={unblockCode}
+                onChange={(e) => setUnblockCode(e.target.value)}
+              />
+            </label>
+            <p className="rcpt-meta">
+              Threat lists will skip this link until its destination changes.
+            </p>
+            <button type="submit" className="rcpt-btn">
+              Unblock link
+            </button>
+          </form>
           <div className="rcpt-header">
             <h1 className="rcpt-title" style={{ margin: 0 }}>
               Open reports ({reports.length})

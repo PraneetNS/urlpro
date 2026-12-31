@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from urllib.parse import parse_qs
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, StringConstraints
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
@@ -61,6 +61,10 @@ class GateSettings(BaseModel):
     password: str | None = None
 
 
+CardTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+CardDescription = Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)]
+
+
 class UpdateLinkRequest(BaseModel):
     """Only the fields that are sent change. Sending null clears a control."""
 
@@ -72,6 +76,8 @@ class UpdateLinkRequest(BaseModel):
     expires_at: AwareDatetime | None = None
     max_clicks: Annotated[StrictInt, Field(ge=1, le=1_000_000_000)] | None = None
     gate: GateSettings | None = None
+    card_title: CardTitle | None = None
+    card_description: CardDescription | None = None
 
 
 class LinkEditItem(BaseModel):
@@ -109,6 +115,8 @@ class ManagedLinkResponse(BaseModel):
     gate_type: str | None
     unused_gate_codes: int
     claimed: bool
+    card_title: str | None
+    card_description: str | None
     edits: list[LinkEditItem]
     rules: list[RuleItem]
     variants: list[VariantItem]
@@ -243,6 +251,8 @@ def _change_destination(db: Session, link: Link, new_url: str, now: datetime) ->
     link.first_failure_at = None
     link.next_check_at = None
     link.snapshot_skip_reason = detect_sensitive_url_reason(new_url)
+    # An administrator cleared the old address, not this one.
+    link.threat_exempt = False
 
     risk = assess_url_risk(new_url)
     db.add(
@@ -410,6 +420,8 @@ def register_link_control_routes(app: FastAPI, cfg: Settings, cache: HotCache) -
             gate_type=link.gate_type,
             unused_gate_codes=unused_codes(db, link),
             claimed=link.owner_id is not None,
+            card_title=link.card_title,
+            card_description=link.card_description,
             edits=[
                 LinkEditItem(old_url=e.old_url, new_url=e.new_url, edited_at=as_utc(e.edited_at))
                 for e in load_link_edits(db, link.id)
@@ -481,6 +493,10 @@ def register_link_control_routes(app: FastAPI, cfg: Settings, cache: HotCache) -
             raise _unprocessable("The start time must be before the expiry.")
         if "max_clicks" in sent:
             link.max_clicks = payload.max_clicks
+        if "card_title" in sent:
+            link.card_title = payload.card_title
+        if "card_description" in sent:
+            link.card_description = payload.card_description or None
         if "gate" in sent:
             _apply_gate(db, link, payload.gate)
         if payload.redirect_type is not None:

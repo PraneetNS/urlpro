@@ -5,6 +5,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
+from urllib.parse import urlsplit
 
 import segno
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
@@ -25,7 +26,8 @@ from app.accounts import (
     register_account_routes,
 )
 from app.alerts import AlertNotifier
-from app.analytics import QR_SOURCE, describe_click
+from app.analytics import QR_SOURCE, describe_click, wants_preview_card
+from app.bio_pages import register_bio_page_routes
 from app.config import Settings, get_settings
 from app.db import check_db_connection, get_db
 from app.developer import (
@@ -54,14 +56,25 @@ from app.links import (
     create_link as create_new_link,
 )
 from app.logging_utils import configure_structured_logging
-from app.models import Change, Job, Link, NetChange, Report, RiskCheck, Snapshot, User
+from app.models import (
+    BioPage,
+    Change,
+    Job,
+    Link,
+    NetChange,
+    Report,
+    RiskCheck,
+    Snapshot,
+    ThreatFeed,
+    User,
+)
 from app.notice import (
     NoticeChangeItem,
     cap_excerpt_pair,
     render_change_notice_html,
     render_risk_warning_html,
 )
-from app.pages import gate_page, message_page
+from app.pages import gate_page, message_page, preview_card
 from app.rate_limit import InMemoryRateLimiter, get_client_ip
 from app.routing import (
     VARIANT_COOKIE,
@@ -470,6 +483,7 @@ def create_app(
 
     register_account_routes(app, cfg)
     register_link_control_routes(app, cfg, cache)
+    register_bio_page_routes(app, cfg)
     register_developer_routes(app, cfg, code_generator=code_generator, txt_lookup=txt_lookup)
 
     @app.get("/api/info", response_model=PublicInfoResponse, tags=["system"])
@@ -942,6 +956,58 @@ def create_app(
         return {"code": link.code, "status": link.status}
 
     @app.post(
+        "/api/admin/links/{code}/unblock",
+        dependencies=[Depends(require_admin)],
+        tags=["admin"],
+    )
+    def admin_unblock_link(
+        code: str,
+        db: Annotated[Session, Depends(get_db)],
+        domain: str | None = None,
+    ) -> dict[str, str]:
+        """Overrule a mistaken block. Threat feeds skip the link until its address changes."""
+        link = load_link_or_404(db, code, domain)
+        for item in (link, *load_children(db, link.id)):
+            if item.status == "blocked":
+                item.status = "active"
+                item.threat_exempt = True
+                if item.snapshot_skip_reason is None:
+                    db.add(Job(type="recheck", link_id=item.id, status="pending", attempts=0))
+        db.commit()
+        cache.purge(link.key)
+        return {"code": link.code, "status": link.status}
+
+    @app.post(
+        "/api/admin/pages/{slug}/block",
+        dependencies=[Depends(require_admin)],
+        tags=["admin"],
+    )
+    def admin_block_page(slug: str, db: Annotated[Session, Depends(get_db)]) -> dict[str, object]:
+        page = db.execute(select(BioPage).where(BioPage.slug == slug)).scalar_one_or_none()
+        if page is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Page not found.")
+        page.blocked = True
+        db.commit()
+        return {"slug": page.slug, "blocked": True}
+
+    @app.get(
+        "/api/admin/threat-feeds",
+        dependencies=[Depends(require_admin)],
+        tags=["admin"],
+    )
+    def admin_threat_feeds(db: Annotated[Session, Depends(get_db)]) -> list[dict[str, object]]:
+        feeds = db.execute(select(ThreatFeed).order_by(ThreatFeed.name)).scalars()
+        return [
+            {
+                "name": feed.name,
+                "entries": feed.entry_count,
+                "last_success_at": as_utc(feed.last_success_at),
+                "last_error": feed.last_error,
+            }
+            for feed in feeds
+        ]
+
+    @app.post(
         "/api/admin/changes/{change_id}/dismiss",
         dependencies=[Depends(require_admin)],
         tags=["admin"],
@@ -1024,6 +1090,20 @@ def create_app(
             return refused
         if link.gate_type is not None:
             return gate_page(code=link.code, gate_type=link.gate_type, query=qr_query(request))
+        if link.card_title is not None and wants_preview_card(request):
+            risk = _load_latest_risk(db, link)
+            if risk is None or risk.level != "high":
+                return count_click(
+                    preview_card(
+                        url=link_url(cfg, link),
+                        title=link.card_title,
+                        description=link.card_description,
+                        host=urlsplit(link.target_url).hostname or "another site",
+                    ),
+                    request,
+                    link_id=link.id,
+                    destination_id=link.id,
+                )
         if link.max_clicks is not None and is_automated_visit(request):
             # Shown instead of a redirect: a bot name must not be a way around the click cap.
             return count_click(
@@ -1248,6 +1328,8 @@ def create_app(
             or link.expires_at is not None
             or link.max_clicks is not None
             or link.has_routing
+            # Chat apps get a card where people get a redirect.
+            or link.card_title is not None
         )
         if not has_rules and cached is not None:
             cache.store(

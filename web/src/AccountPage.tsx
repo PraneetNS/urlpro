@@ -71,7 +71,8 @@ export function AccountPage() {
       {email && (
         <>
           <p className="rcpt-meta">
-            Signed in as {email} · <a href="/developer">Domains, API tokens and webhooks</a>
+            Signed in as {email} · <a href="/pages">Link pages</a> ·{" "}
+            <a href="/developer">Domains, API tokens and webhooks</a>
           </p>
           <ClaimForm onClaimed={load} />
           <section aria-label="Your links">

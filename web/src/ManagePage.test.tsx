@@ -18,6 +18,8 @@ const LINK: ManagedLink = {
   gate_type: null,
   unused_gate_codes: 0,
   claimed: false,
+  card_title: null,
+  card_description: null,
   edits: [],
   rules: [],
   variants: [],

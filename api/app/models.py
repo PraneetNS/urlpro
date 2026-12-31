@@ -94,6 +94,11 @@ class Link(Base):
     parent_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=True
     )
+    card_title: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    card_description: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    threat_exempt: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("false"), nullable=False
+    )
     domain_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("domains.id", ondelete="CASCADE"), nullable=True
     )
@@ -585,4 +590,42 @@ class Delivery(Base):
     next_attempt_at: Mapped[datetime] = _created()
     response_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = _created()
+
+
+class ThreatFeed(Base):
+    __tablename__ = "threat_feeds"
+
+    name: Mapped[str] = mapped_column(String(40), primary_key=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    entry_count: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+
+
+class ThreatEntry(Base):
+    __tablename__ = "threat_entries"
+    __table_args__ = (Index("ix_threat_entries_value_hash", "value_hash"),)
+
+    feed: Mapped[str] = mapped_column(
+        String(40), ForeignKey("threat_feeds.name", ondelete="CASCADE"), primary_key=True
+    )
+    value_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+
+
+class BioPage(Base):
+    __tablename__ = "bio_pages"
+    __table_args__ = (
+        UniqueConstraint("slug", name="uq_bio_pages_slug"),
+        Index("ix_bio_pages_user_id", "user_id"),
+    )
+
+    id: Mapped[int] = _pk()
+    user_id: Mapped[int] = _user_fk()
+    slug: Mapped[str] = mapped_column(String(32), nullable=False)
+    title: Mapped[str] = mapped_column(String(120), nullable=False)
+    bio: Mapped[str] = mapped_column(String(500), nullable=False)
+    # [{"title": ..., "link_id": ...}] in display order.
+    items: Mapped[list[dict[str, Any]]] = _json()
+    blocked: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
     created_at: Mapped[datetime] = _created()
