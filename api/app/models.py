@@ -72,6 +72,9 @@ class Snapshot(Base):
         JSONB, server_default=text("'[]'::jsonb"), nullable=False
     )
     content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    is_candidate: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("false"), nullable=False
+    )
 
 
 class Change(Base):

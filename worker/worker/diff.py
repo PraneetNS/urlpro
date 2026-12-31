@@ -48,6 +48,26 @@ _NOISE_LINE_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"^(?:trending\s+now|most\s+popular|related\s+articles?):?$",
         re.IGNORECASE,
     ),
+    # Rating & review counts (e.g. "4.6 out of 5 stars (1,284 ratings)", "342 customer reviews")
+    re.compile(
+        r"^(?:\d+(?:\.\d+)?\s*(?:out\s+of\s+5|/\s*5)\s*(?:stars?)?\s*"
+        r"(?:\([\d,]+\s*(?:ratings?|reviews?)\))?"
+        r"|[\d,.]+\s*[kKmM]?\s+(?:customer\s+)?(?:ratings?|reviews?))\.?$",
+        re.IGNORECASE,
+    ),
+    # Stock counters (e.g. "Only 3 left in stock", "14 units remaining")
+    re.compile(
+        r"^(?:only\s+)?\d[\d,]*\s+(?:left\s+in\s+stock|in\s+stock|units?\s+(?:left|remaining)|"
+        r"items?\s+(?:left|remaining)|available\s+now)\.?$",
+        re.IGNORECASE,
+    ),
+    # Delivery countdowns (e.g. "Order within 4 hrs 15 mins for delivery tomorrow")
+    re.compile(
+        r"^(?:order\s+within\s+\d+\s*(?:hrs?|hours?|mins?|minutes?)(?:\s+\d+\s*(?:mins?|minutes?))?"
+        r".*?(?:delivery|dispatch|ship|arrive).*|"
+        r"(?:arrives?|delivers?|get\s+it)\s+(?:in\s+\d+\s+(?:days?|hours?)|by\s+tomorrow).*)\.?$",
+        re.IGNORECASE,
+    ),
 )
 
 _INLINE_NOISE_RE = re.compile(
@@ -71,6 +91,17 @@ _NUMBER_RE = re.compile(
     r"\b\d{1,3}(?:,\d{2,3})+(?:\.\d+)?%?"
     r"|\b\d+(?:\.\d+)?%"
     r"|\b\d+(?:\.\d+)?\b"
+)
+_NUMBER_WORD_RE = re.compile(
+    r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|"
+    r"hundred|thousand|million|billion|lakh|lakhs|crore|crores|once|twice)\b",
+    re.IGNORECASE,
+)
+_OBLIGATION_RE = re.compile(
+    r"\b(?:must|shall|will|may|should|required|mandatory|optional|obligated|entitled)\b",
+    re.IGNORECASE,
 )
 
 # Dates: ISO, DD/MM/YYYY, Month DD, YYYY, DD Month YYYY, Q1 2026, FY 2026-27.
@@ -198,6 +229,15 @@ def extract_numbers(text: str) -> Counter[str]:
         raw = match.group(0)
         suffix = "%" if raw.endswith("%") else ""
         counts[_normalize_number_str(raw.rstrip("%")) + suffix] += 1
+    for match in _NUMBER_WORD_RE.finditer(without_dates):
+        counts[f"word:{match.group(0).lower()}"] += 1
+    return counts
+
+
+def extract_obligations(text: str) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for match in _OBLIGATION_RE.finditer(text):
+        counts[match.group(0).lower()] += 1
     return counts
 
 
@@ -225,6 +265,7 @@ def _classify_edit(
     currency_changed = extract_currency_amounts(before) != extract_currency_amounts(after)
     numbers_changed = extract_numbers(before) != extract_numbers(after)
     negation_changed = extract_negations(before) != extract_negations(after)
+    obligation_changed = extract_obligations(before) != extract_obligations(after)
 
     if currency_changed or numbers_changed:
         kind = "number"
@@ -234,6 +275,9 @@ def _classify_edit(
         importance = "high"
     elif negation_changed:
         kind = "negation"
+        importance = "high"
+    elif obligation_changed:
+        kind = "obligation"
         importance = "high"
     else:
         kind = "edited"

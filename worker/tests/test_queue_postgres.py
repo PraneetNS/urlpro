@@ -655,3 +655,148 @@ def test_dead_link_marked_after_three_failures_spread_over_24_hours(pg_engine: E
 
     assert status == "dead"
     assert change_count == 0
+
+
+def test_transient_a_b_a_discards_candidate_and_failed_confirm_retries_then_confirms_once(
+    pg_engine: Engine,
+) -> None:
+    t0 = datetime(2026, 3, 1, 0, 0, tzinfo=UTC)
+    link_id, _ = _insert_link_and_job(pg_engine, code="cand001", run_at=t0)
+    with pg_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE links SET created_at = :t0 WHERE id = :id"),
+            {"t0": t0, "id": link_id},
+        )
+
+    html_a = (
+        "<html><head><title>Store</title></head>"
+        "<body><article><p>Standard plan costs ₹1,000 per month.</p></article></body></html>"
+    )
+    html_b = (
+        "<html><head><title>Store</title></head>"
+        "<body><article><p>Standard plan costs ₹1,500 per month.</p></article></body></html>"
+    )
+
+    def _fetch(html_body: str):
+        return lambda u: FetchResult(u, 200, "text/html", html_body, len(html_body))
+
+    # 1) Initial accepted baseline A at t0.
+    j0 = claim_next_job(pg_engine, now=t0)
+    assert j0 is not None
+    assert (
+        process_job(
+            pg_engine, j0, fetch_fn=_fetch(html_a), robots_fn=lambda _u: "allow", now=t0
+        )
+        == "completed"
+    )
+
+    # 2) A -> B at t0+1h creates candidate snapshot B (is_candidate=True) and unconfirmed change.
+    t1 = t0 + timedelta(hours=1)
+    j1 = claim_next_job(pg_engine, now=t1)
+    assert j1 is not None
+    assert (
+        process_job(
+            pg_engine,
+            j1,
+            fetch_fn=_fetch(html_b),
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            now=t1,
+        )
+        == "change_pending_confirmation"
+    )
+
+    # 3) B -> A at t1+10m dismisses transient change AND discards candidate snapshot B.
+    t2 = t1 + timedelta(minutes=10)
+    j2 = claim_next_job(pg_engine, now=t2)
+    assert j2 is not None and j2.type == "confirm_change"
+    assert (
+        process_job(
+            pg_engine,
+            j2,
+            fetch_fn=_fetch(html_a),
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            now=t2,
+        )
+        == "dismissed_transient"
+    )
+
+    with pg_engine.connect() as conn:
+        snaps_after_aba = conn.execute(
+            text("SELECT is_candidate FROM snapshots WHERE link_id = :id ORDER BY id"),
+            {"id": link_id},
+        ).scalars().all()
+        changes_after_aba = conn.execute(
+            text("SELECT count(*) FROM changes WHERE link_id = :id"), {"id": link_id}
+        ).scalar_one()
+    # Only accepted baseline A remains; no candidate and no changes.
+    assert snaps_after_aba == [False]
+    assert changes_after_aba == 0
+
+    # 4) Next recheck at t0+6h sees B again -> creates pending candidate B.
+    t3 = t0 + timedelta(hours=6)
+    j3 = claim_next_job(pg_engine, now=t3)
+    assert j3 is not None and j3.type == "recheck"
+    assert (
+        process_job(
+            pg_engine,
+            j3,
+            fetch_fn=_fetch(html_b),
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            now=t3,
+        )
+        == "change_pending_confirmation"
+    )
+
+    # 5) First confirmation at t3+10m FAILS -> keeps candidate pending & retries confirm_change!
+    t4 = t3 + timedelta(minutes=10)
+    j4 = claim_next_job(pg_engine, now=t4)
+    assert j4 is not None and j4.type == "confirm_change"
+
+    def _fail(_u: str) -> FetchResult:
+        raise FetchBlockedError("temporary outage")
+
+    assert (
+        process_job(
+            pg_engine,
+            j4,
+            fetch_fn=_fail,
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            now=t4,
+        )
+        == "confirm_retry_scheduled"
+    )
+
+    # 6) Retry confirmation at t4+10m sees B -> confirms EXACTLY ONCE!
+    t5 = t4 + timedelta(minutes=10)
+    j5 = claim_next_job(pg_engine, now=t5)
+    assert j5 is not None and j5.type == "confirm_change"
+    assert (
+        process_job(
+            pg_engine,
+            j5,
+            fetch_fn=_fetch(html_b),
+            robots_fn=lambda _u: "allow",
+            embed_fn=_offline_embed,
+            now=t5,
+        )
+        == "confirmed"
+    )
+
+    with pg_engine.connect() as conn:
+        final_changes = conn.execute(
+            text("SELECT kind, confirmed FROM changes WHERE link_id = :id"), {"id": link_id}
+        ).mappings().all()
+        final_snaps = conn.execute(
+            text("SELECT is_candidate FROM snapshots WHERE link_id = :id ORDER BY id"),
+            {"id": link_id},
+        ).scalars().all()
+
+    assert len(final_changes) == 1
+    assert final_changes[0]["kind"] == "number"
+    assert final_changes[0]["confirmed"] is True
+    # Only accepted snapshots (A and confirmed B) remain; no leftover candidate snapshots.
+    assert final_snaps == [False, False]

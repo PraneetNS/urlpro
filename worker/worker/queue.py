@@ -291,6 +291,7 @@ def _insert_snapshot_in_tx(
     title: str | None,
     paragraphs: list[str],
     content_hash: str,
+    is_candidate: bool = False,
 ) -> int:
     snap_id = conn.execute(
         text(
@@ -302,7 +303,8 @@ def _insert_snapshot_in_tx(
                 final_url,
                 title,
                 paragraphs,
-                content_hash
+                content_hash,
+                is_candidate
             )
             VALUES (
                 :link_id,
@@ -311,7 +313,8 @@ def _insert_snapshot_in_tx(
                 :final_url,
                 :title,
                 CAST(:paragraphs AS jsonb),
-                :content_hash
+                :content_hash,
+                :is_candidate
             )
             RETURNING id
             """
@@ -324,6 +327,7 @@ def _insert_snapshot_in_tx(
             "title": title,
             "paragraphs": json.dumps(paragraphs),
             "content_hash": content_hash,
+            "is_candidate": is_candidate,
         },
     ).scalar_one()
     return int(snap_id)
@@ -355,6 +359,7 @@ def _record_scheduled_failure(
     *,
     now: datetime,
     error: str,
+    retry_job_type: str = "recheck",
 ) -> str:
     """Record a scheduled check failure without creating any change; mark dead after 3 over 24h."""
     created_at = job.link_created_at or now
@@ -392,7 +397,11 @@ def _record_scheduled_failure(
             )
             return "marked_dead"
 
-        next_run = compute_next_check_at(created_at, now)
+        next_run = (
+            now + CONFIRMATION_DELAY
+            if retry_job_type == "confirm_change"
+            else compute_next_check_at(created_at, now)
+        )
         conn.execute(
             text(
                 """
@@ -408,8 +417,8 @@ def _record_scheduled_failure(
                 "link_id": job.link_id,
             },
         )
-        _schedule_job_in_tx(conn, link_id=job.link_id, job_type="recheck", run_at=next_run)
-    return "scheduled_retry"
+        _schedule_job_in_tx(conn, link_id=job.link_id, job_type=retry_job_type, run_at=next_run)
+    return "confirm_retry_scheduled" if retry_job_type == "confirm_change" else "scheduled_retry"
 
 
 def _fetch_and_extract(
@@ -480,7 +489,7 @@ def _process_recheck_job(
                 """
                 SELECT id, title, paragraphs, content_hash
                 FROM snapshots
-                WHERE link_id = :link_id
+                WHERE link_id = :link_id AND is_candidate = FALSE
                 ORDER BY fetched_at DESC, id DESC
                 LIMIT 1
                 """
@@ -548,6 +557,7 @@ def _process_recheck_job(
             title=clean_title,
             paragraphs=clean_paragraphs,
             content_hash=extracted.content_hash,
+            is_candidate=True,
         )
 
         for change in changes:
@@ -681,16 +691,25 @@ def _process_confirm_change_job(
     except FetchSensitiveURLError as exc:
         return _skip_link_and_complete(engine, job, str(exc))
     except Exception as exc:
-        return _record_scheduled_failure(engine, job, now=now, error=str(exc))
+        return _record_scheduled_failure(
+            engine, job, now=now, error=str(exc), retry_job_type="confirm_change"
+        )
 
     if not clean_paragraphs:
-        return _record_scheduled_failure(engine, job, now=now, error=EMPTY_PAGE_SKIP_REASON)
+        return _record_scheduled_failure(
+            engine,
+            job,
+            now=now,
+            error=EMPTY_PAGE_SKIP_REASON,
+            retry_job_type="confirm_change",
+        )
 
     clean_final_url = strip_nul(fetch_result.final_url)
     clean_title = strip_nul(extracted.title) if extracted.title is not None else None
 
     base_title = pending_rows[0]["base_title"]
     base_paragraphs = list(pending_rows[0]["base_paragraphs"] or [])
+    candidate_snap_ids = {int(row["to_snapshot"]) for row in pending_rows}
     re_detected = detect_changes(
         base_title,
         base_paragraphs,
@@ -740,6 +759,7 @@ def _process_confirm_change_job(
                 title=clean_title,
                 paragraphs=clean_paragraphs,
                 content_hash=extracted.content_hash,
+                is_candidate=False,
             )
             for cid in confirmed_ids:
                 conn.execute(
@@ -756,6 +776,13 @@ def _process_confirm_change_job(
 
         for tid in transient_ids:
             conn.execute(text("DELETE FROM changes WHERE id = :tid"), {"tid": tid})
+
+        # Always discard temporary candidate snapshots once confirmation resolves.
+        for cand_id in candidate_snap_ids:
+            conn.execute(
+                text("DELETE FROM snapshots WHERE id = :cand_id AND is_candidate = TRUE"),
+                {"cand_id": cand_id},
+            )
 
         _schedule_job_in_tx(
             conn,

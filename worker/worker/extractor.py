@@ -94,23 +94,88 @@ class _TitleHTMLParser(HTMLParser):
             self._char_count += len(piece)
 
 
+_VOID_HTML_TAGS: frozenset[str] = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "source",
+        "track",
+        "wbr",
+    }
+)
+_IGNORED_CONTAINER_MARKERS: tuple[str, ...] = (
+    "ad-",
+    "ads",
+    "advert",
+    "sponsor",
+    "promo",
+    "banner",
+    "recommend",
+    "related",
+    "carousel",
+    "similar",
+    "also-bought",
+    "upsell",
+    "cross-sell",
+    "suggest",
+    "slider",
+)
+_LIST_PRICE_MARKERS: tuple[str, ...] = (
+    "list",
+    "mrp",
+    "original",
+    "was-",
+    "was_",
+    "old-price",
+    "old_price",
+    "strike",
+    "compare",
+    "regular",
+    "msrp",
+)
+_CURRENT_PRICE_MARKERS: tuple[str, ...] = (
+    "current",
+    "sale",
+    "offer",
+    "final",
+    "selling",
+    "deal",
+    "now-price",
+    "special",
+)
+
+
 class _StructuredPriceParser(HTMLParser):
-    """Linear-time HTMLParser that recovers product prices placed outside article bodies."""
+    """Linear-time HTMLParser that recovers product prices placed outside article bodies.
+
+    Ignores ads, recommendation, related-product, and carousel containers.
+    Preserves price roles (Current price vs List price) without deduplicating equal values.
+    """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.meta_price: str | None = None
         self.meta_currency: str | None = None
-        self.price_texts: list[str] = []
+        self.price_entries: list[tuple[str, str]] = []
         self.jsonld_blocks: list[str] = []
         self._skip_depth = 0
         self._price_depth = 0
+        self._current_price_role = "Price"
         self._current_price_parts: list[str] = []
         self._in_jsonld = False
         self._jsonld_parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         lower = tag.lower()
+        is_void = lower in _VOID_HTML_TAGS
         attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
 
         if lower == "script":
@@ -121,11 +186,13 @@ class _StructuredPriceParser(HTMLParser):
                 self._skip_depth += 1
             return
 
-        if lower in {"style", "noscript", "nav", "footer"}:
-            self._skip_depth += 1
+        if self._skip_depth > 0:
+            if not is_void:
+                self._skip_depth += 1
             return
 
-        if self._skip_depth > 0:
+        if lower in {"style", "noscript", "nav", "footer"}:
+            self._skip_depth += 1
             return
 
         if lower == "meta":
@@ -138,23 +205,47 @@ class _StructuredPriceParser(HTMLParser):
             return
 
         cls_id = f"{attr_map.get('class', '')} {attr_map.get('id', '')}".lower()
-        if any(ad in cls_id for ad in ("ad-", "ads", "advert", "sponsor", "promo", "banner")):
-            self._skip_depth += 1
+        if any(marker in cls_id for marker in _IGNORED_CONTAINER_MARKERS):
+            if not is_void:
+                self._skip_depth += 1
             return
 
         itemprop = attr_map.get("itemprop", "").lower()
         is_price_el = itemprop == "price" or "price" in cls_id
         if is_price_el and self._price_depth == 0:
-            self._price_depth = 1
+            if any(m in cls_id for m in _LIST_PRICE_MARKERS):
+                role = "List price"
+            elif any(m in cls_id for m in _CURRENT_PRICE_MARKERS) or itemprop == "price":
+                role = "Current price"
+            else:
+                role = "Price"
+            self._current_price_role = role
             self._current_price_parts = []
             content_attr = attr_map.get("content", "")
             if content_attr:
                 self._current_price_parts.append(content_attr)
+            if not is_void:
+                self._price_depth = 1
+            else:
+                self._flush_price()
         elif self._price_depth > 0:
-            self._price_depth += 1
+            if lower in {"s", "del"} and self._current_price_role == "Price":
+                self._current_price_role = "List price"
+            if not is_void:
+                self._price_depth += 1
+
+    def _flush_price(self) -> None:
+        text = _normalize_line(" ".join(self._current_price_parts))
+        if text and len(text) <= 200 and _PRICE_VALUE_RE.search(text):
+            self.price_entries.append((self._current_price_role, text))
+        self._current_price_parts = []
+        self._current_price_role = "Price"
 
     def handle_endtag(self, tag: str) -> None:
         lower = tag.lower()
+        if lower in _VOID_HTML_TAGS:
+            return
+
         if lower == "script" and self._in_jsonld:
             self._in_jsonld = False
             block = "".join(self._jsonld_parts).strip()
@@ -164,17 +255,13 @@ class _StructuredPriceParser(HTMLParser):
             return
 
         if self._skip_depth > 0:
-            if lower in {"script", "style", "noscript", "nav", "footer", "div", "aside", "section"}:
-                self._skip_depth = max(0, self._skip_depth - 1)
+            self._skip_depth -= 1
             return
 
         if self._price_depth > 0:
             self._price_depth -= 1
             if self._price_depth == 0:
-                text = _normalize_line(" ".join(self._current_price_parts))
-                if text and len(text) <= 200 and _PRICE_VALUE_RE.search(text):
-                    self.price_texts.append(text)
-                self._current_price_parts = []
+                self._flush_price()
 
     def handle_data(self, data: str) -> None:
         if self._in_jsonld:
@@ -187,7 +274,7 @@ class _StructuredPriceParser(HTMLParser):
             self._current_price_parts.append(data)
 
 
-def _extract_jsonld_prices(obj: Any, out: list[str]) -> None:
+def _extract_jsonld_prices(obj: Any, out: list[tuple[str, str]]) -> None:
     if isinstance(obj, list):
         for item in obj:
             _extract_jsonld_prices(item, out)
@@ -201,7 +288,7 @@ def _extract_jsonld_prices(obj: Any, out: list[str]) -> None:
     if price is not None and str(price).strip():
         currency = str(obj.get("priceCurrency") or "").strip()
         label = f"{currency} {price}".strip() if currency else str(price).strip()
-        out.append(f"Price: {label}")
+        out.append(("Current price", label))
 
 
 def _extract_supplementary_prices(raw_html: str) -> list[str]:
@@ -212,32 +299,34 @@ def _extract_supplementary_prices(raw_html: str) -> list[str]:
     except Exception:
         return []
 
-    found: list[str] = []
+    entries: list[tuple[str, str]] = []
     if parser.meta_price:
         label = (
             f"{parser.meta_currency} {parser.meta_price}".strip()
             if parser.meta_currency
             else parser.meta_price
         )
-        found.append(f"Price: {label}")
+        entries.append(("Current price", label))
 
     for block in parser.jsonld_blocks:
         try:
             data = json.loads(block)
         except ValueError:
             continue
-        _extract_jsonld_prices(data, found)
+        _extract_jsonld_prices(data, entries)
 
-    found.extend(parser.price_texts)
+    entries.extend(parser.price_entries)
 
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for item in found:
-        norm = _normalize_line(item)
-        if norm and norm.lower() not in seen:
-            seen.add(norm.lower())
-            deduped.append(norm)
-    return deduped
+    # Keep distinct price roles (e.g. Current price vs List price) even when their values match.
+    result: list[str] = []
+    seen_role_value: set[tuple[str, str]] = set()
+    for role, val in entries:
+        norm_val = _normalize_line(val)
+        key = (role.lower(), norm_val.lower())
+        if norm_val and key not in seen_role_value:
+            seen_role_value.add(key)
+            result.append(f"{role}: {norm_val}")
+    return result
 
 
 def extract_html_title(raw_html: str) -> str | None:
@@ -284,15 +373,13 @@ def extract_content(raw_text: str, content_type: str) -> ExtractedPage:
                 paragraphs.append(normalized)
 
     # Recover product prices placed outside article bodies (e.g. sidebar buy-box, JSON-LD, meta).
+    # Keep distinct price roles (Current price vs List price) without deduplicating equal values.
     if paragraphs:
-        existing_blob = "\n".join(paragraphs).lower()
+        existing_lower = {p.lower() for p in paragraphs}
         for price_text in _extract_supplementary_prices(cleaned_raw):
-            digits = re.sub(r"[^\d.]", "", price_text)
-            if price_text.lower() not in existing_blob and (
-                not digits or digits not in re.sub(r"[^\d.]", "", existing_blob)
-            ):
+            if price_text.lower() not in existing_lower:
                 paragraphs.append(price_text)
-                existing_blob += f"\n{price_text.lower()}"
+                existing_lower.add(price_text.lower())
 
     return ExtractedPage(
         title=title,

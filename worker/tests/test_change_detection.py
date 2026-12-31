@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from tests.fixtures_change_detection import FIXTURES, ChangeFixture
+from tests.fixtures_real_world import REAL_WORLD_FIXTURES
 from worker.diff import detect_changes
 from worker.extractor import extract_content
 from worker.fetcher import FetchError, FetchResult, FetchStatusError
@@ -31,6 +32,86 @@ def _offline_hash_embed(texts: list[str]) -> list[list[float]]:
 
 def test_fixture_suite_has_at_least_30_pairs() -> None:
     assert len(FIXTURES) >= 30
+    assert len(REAL_WORLD_FIXTURES) >= 20
+
+
+@pytest.mark.parametrize("fixture", REAL_WORLD_FIXTURES, ids=lambda f: f.name)
+def test_real_world_fixture_through_real_extractor(fixture: ChangeFixture) -> None:
+    before_page = extract_content(fixture.before_html, "text/html")
+    after_page = extract_content(fixture.after_html, "text/html")
+
+    changes = detect_changes(
+        before_page.title,
+        before_page.paragraphs,
+        after_page.title,
+        after_page.paragraphs,
+        embed_fn=_offline_hash_embed,
+    )
+
+    if fixture.expect_flagged:
+        assert changes, f"False negative on {fixture.name} ({fixture.category})"
+        found_kinds = {c.kind for c in changes}
+        assert found_kinds & fixture.expected_kinds, (
+            f"Fixture {fixture.name}: expected one of {fixture.expected_kinds}, got {found_kinds}"
+        )
+        if fixture.category in {"price", "date", "negation", "obligation"}:
+            assert any(c.importance == "high" for c in changes), (
+                f"Fixture {fixture.name} ({fixture.category}) must be marked high importance"
+            )
+    else:
+        assert changes == [], f"False positive on noise fixture {fixture.name}: {changes}"
+
+
+def test_number_words_and_obligation_words_are_high_importance() -> None:
+    num_word_changes = detect_changes(
+        "Policy",
+        ["Returns are accepted within thirty days of purchase."],
+        "Policy",
+        ["Returns are accepted within seven days of purchase."],
+        embed_fn=_offline_hash_embed,
+    )
+    assert len(num_word_changes) == 1
+    assert num_word_changes[0].kind == "number"
+    assert num_word_changes[0].importance == "high"
+
+    obligation_changes = detect_changes(
+        "Terms",
+        ["The provider shall notify users before terminating accounts."],
+        "Terms",
+        ["The provider may notify users before terminating accounts."],
+        embed_fn=_offline_hash_embed,
+    )
+    assert len(obligation_changes) == 1
+    assert obligation_changes[0].importance == "high"
+
+
+def test_price_roles_kept_and_equal_values_not_deduplicated() -> None:
+    before_html = (
+        "<html><head><title>Laptop</title></head><body>"
+        "<main><article><p>Fast laptop with crisp display and long battery life.</p></article>"
+        "<aside><div class='current-price'>₹49,999</div>"
+        "<div class='list-price'><s>₹59,999</s></div></aside></main></body></html>"
+    )
+    after_html = (
+        "<html><head><title>Laptop</title></head><body>"
+        "<main><article><p>Fast laptop with crisp display and long battery life.</p></article>"
+        "<aside><div class='current-price'>₹59,999</div>"
+        "<div class='list-price'><s>₹59,999</s></div></aside></main></body></html>"
+    )
+    before_page = extract_content(before_html, "text/html")
+    after_page = extract_content(after_html, "text/html")
+    changes = detect_changes(
+        before_page.title,
+        before_page.paragraphs,
+        after_page.title,
+        after_page.paragraphs,
+        embed_fn=_offline_hash_embed,
+    )
+    assert len(changes) == 1
+    assert changes[0].kind == "number"
+    assert changes[0].importance == "high"
+    assert changes[0].before_excerpt and "49,999" in changes[0].before_excerpt
+    assert changes[0].after_excerpt and "59,999" in changes[0].after_excerpt
 
 
 @pytest.mark.parametrize("fixture", FIXTURES, ids=lambda f: f.name)

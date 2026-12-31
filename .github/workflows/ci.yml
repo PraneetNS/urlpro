@@ -79,11 +79,17 @@ jobs:
           --health-retries=10
     env:
       DATABASE_URL: postgresql+psycopg://receipts:receipts@localhost:5432/receipts_worker_test
+      FASTEMBED_CACHE_PATH: /tmp/fastembed_cache
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
+      - name: Cache multilingual embedding model
+        uses: actions/cache@v4
+        with:
+          path: /tmp/fastembed_cache
+          key: fastembed-multilingual-minilm-v1
       - name: Run database migrations for worker integration tests
         working-directory: api
         run: |
