@@ -1082,9 +1082,10 @@ def test_risk_empty_text_keeps_url_risk_on_failure_reruns_recheck_skips_token(
         "<body><p>Hello world article.</p></body></html>"
     )
     phish_html = (
-        "<html><head><title>PayPal Verify</title></head>"
+        "<html><head><title>Blog</title></head>"
         "<body><p>Hello world article.</p>"
-        '<form action="/steal"><input type="password" name="pw"></form></body></html>'
+        '<form action="/steal" aria-label="PayPal"><input type="password" name="pw"></form>'
+        "</body></html>"
     )
     j_re0 = claim_next_job(pg_engine, now=t0)
     assert j_re0 is not None
