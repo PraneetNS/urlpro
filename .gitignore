@@ -9,6 +9,7 @@ __pycache__/
 # Node / Web
 node_modules/
 web/dist/
+*.tsbuildinfo
 
 # Environment
 .env
