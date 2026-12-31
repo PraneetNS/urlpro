@@ -1,6 +1,8 @@
 from functools import lru_cache
+from typing import Self
 from urllib.parse import urlparse
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _WEAK_SECRETS: frozenset[str] = frozenset(
@@ -29,6 +31,19 @@ class WorkerSettings(BaseSettings):
     worker_base_backoff_seconds: int = 30
     bot_contact_url: str = ""
     alert_webhook_url: str = ""
+    base_url: str = "http://localhost:8000"
+    click_event_retention_days: int = 90
+    redis_url: str = ""
+    # Only turn edge caching on together with a purge endpoint (Cloudflare's format).
+    edge_cache_seconds: int = 0
+    edge_purge_url: str = ""
+    edge_purge_token: str = ""
+
+    @model_validator(mode="after")
+    def _edge_cache_needs_purge(self) -> Self:
+        if self.edge_cache_seconds and not (self.edge_purge_url and self.edge_purge_token):
+            raise ValueError("EDGE_CACHE_SECONDS needs EDGE_PURGE_URL and EDGE_PURGE_TOKEN.")
+        return self
 
     def validate_production_config(self) -> None:
         """Refuse to start worker in production without real DB password and bot address."""

@@ -15,6 +15,19 @@ services:
       timeout: 5s
       retries: 10
 
+  # Holds short-lived redirects and the click stream. "noeviction" keeps clicks from being
+  # dropped silently; the API carries on without Redis if it is full or down.
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   migrate:
     build:
       context: ./api
@@ -30,6 +43,10 @@ services:
     build:
       context: ./api
     environment:
+      REDIS_URL: redis://redis:6379/0
+      EDGE_CACHE_SECONDS: ${EDGE_CACHE_SECONDS:-0}
+      EDGE_PURGE_URL: ${EDGE_PURGE_URL:-}
+      EDGE_PURGE_TOKEN: ${EDGE_PURGE_TOKEN:-}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-receipts}:${POSTGRES_PASSWORD:-receipts}@db:5432/${POSTGRES_DB:-receipts}
       BASE_URL: ${BASE_URL:-http://localhost:8000}
       WEB_BASE_URL: ${WEB_BASE_URL:-http://localhost:5173}
@@ -60,9 +77,29 @@ services:
     build:
       context: ./worker
     environment:
+      REDIS_URL: redis://redis:6379/0
+      BASE_URL: ${BASE_URL:-http://localhost:8000}
+      EDGE_CACHE_SECONDS: ${EDGE_CACHE_SECONDS:-0}
+      EDGE_PURGE_URL: ${EDGE_PURGE_URL:-}
+      EDGE_PURGE_TOKEN: ${EDGE_PURGE_TOKEN:-}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-receipts}:${POSTGRES_PASSWORD:-receipts}@db:5432/${POSTGRES_DB:-receipts}
       WORKER_POLL_INTERVAL_SECONDS: ${WORKER_POLL_INTERVAL_SECONDS:-5}
     depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  analytics:
+    build:
+      context: ./worker
+    command: ["uv", "run", "--frozen", "--no-dev", "python", "-m", "worker.analytics"]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-receipts}:${POSTGRES_PASSWORD:-receipts}@db:5432/${POSTGRES_DB:-receipts}
+    depends_on:
+      redis:
+        condition: service_healthy
       db:
         condition: service_healthy
       migrate:
@@ -81,3 +118,4 @@ services:
 
 volumes:
   postgres_data:
+  redis_data:

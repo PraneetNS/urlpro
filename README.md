@@ -57,12 +57,21 @@ claimed it, can manage it at `/manage/{code}`:
   snapshot and scam check and is listed on the receipt. A split test sets one cookie per link.
   Country rules need a local GeoIP file; see `GEOIP_DB_PATH` in `.env.example`.
 
+- **Clicks** are shown at `/stats/{code}`. People, chat previews and bots are counted apart.
+
 There is no email service, so addresses are not verified and forgotten passwords cannot be reset.
+
+## Speed and analytics
+
+Redis is optional (`REDIS_URL`). It caches redirects for links without rules for up to 30 seconds,
+and edits, kills and new warnings purge them at once. It also carries click events to
+`python -m worker.analytics`, which stores them. If Redis is down, redirects read PostgreSQL and
+those clicks are not counted.
 
 ## Linting & tests
 
-The PostgreSQL tests need `DATABASE_URL` to point at a migrated test database. The worker tests
-empty its tables, so never use a real one.
+The PostgreSQL tests need `DATABASE_URL` to point at a migrated test database, and the cache
+tests need `TEST_REDIS_URL`. The worker tests empty their database, so never use a real one.
 
 
 ```bash

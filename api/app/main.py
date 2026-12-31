@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
+from starlette.background import BackgroundTask
 
 from app.accounts import (
     as_utc,
@@ -23,8 +24,10 @@ from app.accounts import (
     register_account_routes,
 )
 from app.alerts import AlertNotifier
+from app.analytics import describe_click
 from app.config import Settings, get_settings
 from app.db import check_db_connection, get_db
+from app.hot_cache import CachedRedirect, HotCache, Lookup
 from app.link_controls import (
     Availability,
     LinkEditItem,
@@ -331,6 +334,7 @@ def create_app(
     report_rate_limiter: InMemoryRateLimiter | None = None,
     admin_rate_limiter: InMemoryRateLimiter | None = None,
     alert_notifier: AlertNotifier | None = None,
+    hot_cache: HotCache | None = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
     cfg.validate_production_config()
@@ -348,6 +352,8 @@ def create_app(
         window_seconds=cfg.rate_limit_admin_window_seconds,
     )
     alerts = alert_notifier or AlertNotifier(cfg.alert_webhook_url, service="api")
+
+    cache = hot_cache or HotCache(cfg, alerts)
 
     app = FastAPI(title="Receipts API", version="0.1.0")
 
@@ -436,7 +442,7 @@ def create_app(
         )
 
     register_account_routes(app, cfg)
-    register_link_control_routes(app, cfg)
+    register_link_control_routes(app, cfg, cache)
 
     @app.get("/api/info", response_model=PublicInfoResponse, tags=["system"])
     def public_info() -> PublicInfoResponse:
@@ -771,6 +777,7 @@ def create_app(
             link.status = "deleted"
             set_children_status(db, link, "deleted")
             db.commit()
+        cache.purge(link.code)
 
         return DeleteLinkResponse(code=link.code, status=link.status)
 
@@ -916,6 +923,7 @@ def create_app(
         for rep in db.execute(select(Report).where(Report.link_id == link.id)).scalars().all():
             rep.resolved = True
         db.commit()
+        cache.purge(link.code)
         return {"code": link.code, "status": link.status}
 
     @app.post(
@@ -948,6 +956,7 @@ def create_app(
         for rep in db.execute(select(Report).where(Report.change_id == change_id)).scalars().all():
             rep.resolved = True
         db.commit()
+        cache.purge(db.get_one(Link, change.link_id).code)
         return {"id": change.id, "dismissed": True}
 
     @app.post(
@@ -981,6 +990,17 @@ def create_app(
                 headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store"},
             )
 
+        # A cache hit answers without touching the database.
+        cached = cache.lookup(code)
+        if cached.entry is not None:
+            entry = cached.entry
+            return count_click(
+                redirect(entry.url, entry.redirect_type, plain=True),
+                request,
+                link_id=entry.link_id,
+                destination_id=entry.link_id,
+            )
+
         link = load_link_or_404(db, code)
         refused = refuse_visit(link)
         if refused is not None:
@@ -989,11 +1009,16 @@ def create_app(
             return gate_page(code=link.code, gate_type=link.gate_type)
         if link.max_clicks is not None and is_automated_visit(request):
             # Shown instead of a redirect: a bot name must not be a way around the click cap.
-            return message_page(
-                "Shared link",
-                "Open this link in a browser to continue.",
-                status_code=status.HTTP_200_OK,
-                preview_url=f"{cfg.web_base_url.rstrip('/')}/{link.code}+",
+            return count_click(
+                message_page(
+                    "Shared link",
+                    "Open this link in a browser to continue.",
+                    status_code=status.HTTP_200_OK,
+                    preview_url=f"{cfg.web_base_url.rstrip('/')}/{link.code}+",
+                ),
+                request,
+                link_id=link.id,
+                destination_id=link.id,
             )
         route = route_visit(db, link, request)
         if not take_click(db, link):
@@ -1001,7 +1026,7 @@ def create_app(
             return unavailable_page(link, "exhausted")
         if link.max_clicks is not None:
             db.commit()
-        return deliver(db, link, route)
+        return deliver(db, link, route, request, cached=cached)
 
     @app.post("/{code}", tags=["redirects"])
     def open_gated_link(
@@ -1045,7 +1070,7 @@ def create_app(
         refund_attempt(db, limits)
         if not opened:
             return unavailable_page(link, "exhausted")
-        return deliver(db, link, route, redirect_status=status.HTTP_303_SEE_OTHER)
+        return deliver(db, link, route, request, redirect_status=status.HTTP_303_SEE_OTHER)
 
     def unavailable_page(link: Link, availability: str) -> Response:
         title, message, status_code = _UNAVAILABLE_PAGES[availability]
@@ -1092,10 +1117,48 @@ def create_app(
             )
         return route
 
-    def deliver(
-        db: Session, link: Link, route: Route, *, redirect_status: int | None = None
+    def redirect(url: str, status_code: int, *, plain: bool) -> Response:
+        """Only plain links, whose answer is the same for everyone, may be kept at the edge."""
+        permanent = status_code == status.HTTP_301_MOVED_PERMANENTLY
+        return RedirectResponse(
+            url=url,
+            status_code=status_code,
+            headers={
+                "Cache-Control": (
+                    f"private, max-age={PERMANENT_REDIRECT_MAX_AGE}" if permanent else "no-store"
+                ),
+                **(cache.edge_headers() if plain else {}),
+            },
+        )
+
+    def count_click(
+        response: Response, request: Request, *, link_id: int, destination_id: int
     ) -> Response:
-        response = answer(db, link, route.destination, redirect_status=redirect_status)
+        """Queue the visit for analytics after the response has been sent."""
+        if cache.enabled:
+            event = describe_click(
+                request,
+                link_id=link_id,
+                destination_id=destination_id,
+                ip=get_client_ip(request, cfg.trusted_proxy_list),
+                geoip=get_geoip(cfg.geoip_db_path),
+            )
+            response.background = BackgroundTask(cache.record_click, event)
+        return response
+
+    def deliver(
+        db: Session,
+        link: Link,
+        route: Route,
+        request: Request,
+        *,
+        redirect_status: int | None = None,
+        cached: Lookup | None = None,
+    ) -> Response:
+        response = answer(
+            db, link, route.destination, redirect_status=redirect_status, cached=cached
+        )
+        count_click(response, request, link_id=link.id, destination_id=route.destination.id)
         if route.variant is not None:
             response.set_cookie(
                 VARIANT_COOKIE,
@@ -1109,7 +1172,12 @@ def create_app(
         return response
 
     def answer(
-        db: Session, link: Link, destination: Link, *, redirect_status: int | None
+        db: Session,
+        link: Link,
+        destination: Link,
+        *,
+        redirect_status: int | None,
+        cached: Lookup | None,
     ) -> Response:
         """Answer an allowed visit: risk warning, then change notice, then the redirect."""
         web_base = cfg.web_base_url.rstrip("/")
@@ -1157,16 +1225,21 @@ def create_app(
                 headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store"},
             )
 
-        if link.redirect_type == status.HTTP_301_MOVED_PERMANENTLY:
-            return RedirectResponse(
-                url=destination.target_url,
-                status_code=status.HTTP_301_MOVED_PERMANENTLY,
-                headers={"Cache-Control": f"private, max-age={PERMANENT_REDIRECT_MAX_AGE}"},
+        has_rules = (
+            link.gate_type is not None
+            or link.starts_at is not None
+            or link.expires_at is not None
+            or link.max_clicks is not None
+            or link.has_routing
+        )
+        if not has_rules and cached is not None:
+            cache.store(
+                link.code,
+                CachedRedirect(link.id, link.target_url, link.redirect_type),
+                cached.generation,
             )
-        return RedirectResponse(
-            url=destination.target_url,
-            status_code=redirect_status or status.HTTP_302_FOUND,
-            headers={"Cache-Control": "no-store"},
+        return redirect(
+            destination.target_url, redirect_status or link.redirect_type, plain=not has_rules
         )
 
     return app

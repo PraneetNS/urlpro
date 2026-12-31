@@ -1,6 +1,5 @@
 """Owner controls for a link, and the access rules applied to each visit."""
 
-import re
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 from urllib.parse import parse_qs
@@ -19,8 +18,10 @@ from app.accounts import (
     optional_user,
     too_many_attempts,
 )
+from app.analytics import Days, StatsResponse, build_stats, classify_visit
 from app.config import Settings
 from app.db import get_db
+from app.hot_cache import HotCache
 from app.models import Change, GateCode, Job, Link, LinkEdit, NetChange, RiskCheck, Snapshot, User
 from app.routing import (
     RoutingRequest,
@@ -49,12 +50,6 @@ MAX_GATE_FORM_BYTES = 4096
 MAX_UNUSED_GATE_CODES = 200
 # Namespace for the per-link advisory lock.
 _OWNER_CHANGE_LOCK = 7001
-
-_AUTOMATED_AGENT_RE = re.compile(
-    r"(?<!cu)bot(?:\b|_)|crawl|spider|slurp|facebookexternalhit|facebookcatalog|whatsapp|"
-    r"telegram|skypeuripreview|embedly|quora link preview|iframely|vkshare|preview",
-    re.IGNORECASE,
-)
 
 
 class GateSettings(BaseModel):
@@ -148,12 +143,7 @@ def hides_destination(link: Link, now: datetime) -> bool:
 
 def is_automated_visit(request: Request) -> bool:
     """Known unfurlers, crawlers and browser prefetches, which must not use up clicks."""
-    purpose = " ".join(
-        request.headers.get(name, "") for name in ("sec-purpose", "purpose", "x-purpose", "x-moz")
-    ).lower()
-    if "prefetch" in purpose or "preview" in purpose:
-        return True
-    return _AUTOMATED_AGENT_RE.search(request.headers.get("user-agent", "")) is not None
+    return classify_visit(request) != "human"
 
 
 def take_click(db: Session, link: Link) -> bool:
@@ -324,7 +314,7 @@ def load_link_edits(db: Session, link_id: int) -> list[LinkEdit]:
     )
 
 
-def register_link_control_routes(app: FastAPI, cfg: Settings) -> None:
+def register_link_control_routes(app: FastAPI, cfg: Settings, cache: HotCache) -> None:
     check_origin = Depends(build_origin_check(cfg))
 
     def owned_link(
@@ -447,6 +437,12 @@ def register_link_control_routes(app: FastAPI, cfg: Settings) -> None:
     ) -> ManagedLinkResponse:
         return describe(db, link)
 
+    @app.get("/api/links/{code}/stats", response_model=StatsResponse, tags=["owner"])
+    def link_stats(
+        link: OwnedLink, db: Annotated[Session, Depends(get_db)], days: Days = 30
+    ) -> StatsResponse:
+        return build_stats(db, link, days, enabled=cache.enabled)
+
     @app.patch(
         "/api/links/{code}",
         response_model=ManagedLinkResponse,
@@ -500,6 +496,7 @@ def register_link_control_routes(app: FastAPI, cfg: Settings) -> None:
                 "Browsers may remember a 301 and skip later warnings, edits and disabling."
             )
         db.commit()
+        cache.purge(link.code)
         return describe(db, link, warnings)
 
     @app.put(
@@ -525,6 +522,7 @@ def register_link_control_routes(app: FastAPI, cfg: Settings) -> None:
         replace_routing(db, link, payload, datetime.now(UTC))
         _check_permanent_allowed(db, link)
         db.commit()
+        cache.purge(link.code)
         warnings = []
         if any(r.country for r in payload.rules) and not get_geoip(cfg.geoip_db_path).available:
             warnings.append(
@@ -544,6 +542,7 @@ def register_link_control_routes(app: FastAPI, cfg: Settings) -> None:
         if link.disabled_at is None:
             link.disabled_at = datetime.now(UTC)
             db.commit()
+        cache.purge(link.code)
         return describe(db, link)
 
     @app.post(
@@ -557,6 +556,7 @@ def register_link_control_routes(app: FastAPI, cfg: Settings) -> None:
     ) -> ManagedLinkResponse:
         link.disabled_at = None
         db.commit()
+        cache.purge(link.code)
         return describe(db, link)
 
     @app.post(

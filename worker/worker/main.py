@@ -9,6 +9,7 @@ from sqlalchemy.engine import Engine
 
 from worker.alerts import AlertNotifier
 from worker.config import WorkerSettings, get_worker_settings
+from worker.hot_cache import CachePurger
 from worker.logging_utils import configure_structured_logging
 from worker.queue import claim_next_job, process_job
 
@@ -35,6 +36,7 @@ def run_worker(
 
     alerts = AlertNotifier(cfg.alert_webhook_url, service="worker")
     engine = create_engine(cfg.database_url, pool_pre_ping=True)
+    purger = CachePurger(cfg, alerts)
     running = True
     iterations = 0
 
@@ -66,6 +68,7 @@ def run_worker(
                         max_attempts=cfg.worker_max_attempts,
                         base_backoff_seconds=cfg.worker_base_backoff_seconds,
                     )
+                    purger.purge_link(engine, job.link_id)
                     logger.info(
                         "Processed job %s for link %s -> %s", job.id, job.link_id, outcome
                     )

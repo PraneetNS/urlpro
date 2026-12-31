@@ -180,6 +180,9 @@ export function ManagePage({ code }: { code: string }) {
               <a href={`/${link.code}+`} className="rcpt-btn">
                 View receipt
               </a>
+              <a href={`/stats/${link.code}`} className="rcpt-btn">
+                Clicks
+              </a>
               {signedIn && token && !link.claimed && (
                 <button type="button" className="rcpt-btn" onClick={claim}>
                   Add to my account

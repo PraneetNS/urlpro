@@ -110,6 +110,18 @@ EXPECTED_TABLES: dict[str, set[str]] = {
         "destination_id",
     },
     "variants": {"id", "link_id", "weight", "destination_id"},
+    "click_events": {
+        "event_id",
+        "link_id",
+        "destination_id",
+        "occurred_at",
+        "kind",
+        "country",
+        "device",
+        "referrer",
+        "source",
+    },
+    "daily_stats": {"link_id", "day", "kind", "dimension", "value", "clicks"},
     "attempt_counters": {"key", "window_start", "attempts"},
 }
 
@@ -129,6 +141,6 @@ def test_alembic_has_single_head_revision() -> None:
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
     assert len(heads) == 1
-    assert heads[0] == "0010_smart_routing"
+    assert heads[0] == "0011_analytics"
     for rev in script.walk_revisions():
         assert len(rev.revision) <= 32, f"Revision ID exceeds VARCHAR(32): {rev.revision}"

@@ -36,11 +36,31 @@ services:
     networks:
       - internal
 
+  # Holds short-lived redirects and the click stream. "noeviction" keeps clicks from being
+  # dropped silently; the API carries on without Redis if it is full or down.
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - internal
+
   migrate:
     build:
       context: ./api
     command: ["uv", "run", "--frozen", "--no-dev", "alembic", "upgrade", "head"]
     environment:
+      REDIS_URL: redis://redis:6379/0
+      EDGE_CACHE_SECONDS: ${EDGE_CACHE_SECONDS:-0}
+      EDGE_PURGE_URL: ${EDGE_PURGE_URL:-}
+      EDGE_PURGE_TOKEN: ${EDGE_PURGE_TOKEN:-}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
     volumes:
       - ./geoip:/geoip:ro
@@ -109,11 +129,37 @@ services:
     restart: unless-stopped
     environment:
       APP_ENV: production
+      REDIS_URL: redis://redis:6379/0
+      BASE_URL: ${BASE_URL:-https://${SITE_DOMAIN}}
+      EDGE_CACHE_SECONDS: ${EDGE_CACHE_SECONDS:-0}
+      EDGE_PURGE_URL: ${EDGE_PURGE_URL:-}
+      EDGE_PURGE_TOKEN: ${EDGE_PURGE_TOKEN:-}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
       WORKER_POLL_INTERVAL_SECONDS: ${WORKER_POLL_INTERVAL_SECONDS:-5}
       BOT_CONTACT_URL: ${BOT_CONTACT_URL:?BOT_CONTACT_URL must be set}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
     depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - internal
+
+  analytics:
+    build:
+      context: ./worker
+    restart: unless-stopped
+    command: ["uv", "run", "--frozen", "--no-dev", "python", "-m", "worker.analytics"]
+    environment:
+      APP_ENV: production
+      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      BOT_CONTACT_URL: ${BOT_CONTACT_URL:?BOT_CONTACT_URL must be set}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+    depends_on:
+      redis:
+        condition: service_healthy
       db:
         condition: service_healthy
       migrate:
@@ -143,3 +189,4 @@ volumes:
   postgres_data:
   caddy_data:
   caddy_config:
+  redis_data:

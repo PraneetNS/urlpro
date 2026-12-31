@@ -1,6 +1,8 @@
 from functools import lru_cache
+from typing import Self
 from urllib.parse import urlparse
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_BLOCKED_SHORTENERS = (
@@ -42,10 +44,21 @@ class Settings(BaseSettings):
     rate_limit_admin_window_seconds: int = 60
     trusted_proxies: str = ""
     geoip_db_path: str = ""
+    redis_url: str = ""
+    # Only turn edge caching on together with a purge endpoint (Cloudflare's format).
+    edge_cache_seconds: int = 0
+    edge_purge_url: str = ""
+    edge_purge_token: str = ""
     admin_token: str = ""
     removal_contact_email: str = ""
     bot_contact_url: str = ""
     alert_webhook_url: str = ""
+
+    @model_validator(mode="after")
+    def _edge_cache_needs_purge(self) -> Self:
+        if self.edge_cache_seconds and not (self.edge_purge_url and self.edge_purge_token):
+            raise ValueError("EDGE_CACHE_SECONDS needs EDGE_PURGE_URL and EDGE_PURGE_TOKEN.")
+        return self
 
     @property
     def cors_origin_list(self) -> list[str]:

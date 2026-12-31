@@ -22,8 +22,13 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
     env:
       DATABASE_URL: postgresql+psycopg://receipts:receipts@localhost:5432/receipts_test
+      TEST_REDIS_URL: redis://localhost:6379/3
     defaults:
       run:
         working-directory: api
@@ -77,8 +82,13 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
     env:
       DATABASE_URL: postgresql+psycopg://receipts:receipts@localhost:5432/receipts_worker_test
+      TEST_REDIS_URL: redis://localhost:6379/4
       FASTEMBED_CACHE_PATH: /tmp/fastembed_cache
     steps:
       - uses: actions/checkout@v4
@@ -149,7 +159,7 @@ jobs:
           migrate_exit=$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -a -q migrate)")
           echo "migrate exit code: ${migrate_exit}"
           test "${migrate_exit}" = "0"
-          for svc in db api worker web; do
+          for svc in db redis api worker analytics web; do
             state=$(docker inspect -f '{{.State.Status}}' "$(docker compose ps -a -q "${svc}")")
             echo "${svc} state: ${state}"
             test "${state}" = "running"
@@ -324,12 +334,36 @@ jobs:
           echo "Status after restore (expected 302): ${restored}"
           test "${restored}" = "302"
       - name: Load test redirects at 100 requests per second
+        env:
+          SITE_DOMAIN: ":80"
+          POSTGRES_USER: receipts_prod
+          POSTGRES_PASSWORD: prod-ci-strong-db-password-9876
+          POSTGRES_DB: receipts_prod
+          ADMIN_TOKEN: prod-ci-strong-admin-token-987654
+          REMOVAL_CONTACT_EMAIL: abuse@example.com
+          BOT_CONTACT_URL: https://example.com/privacy
         run: |
           create_resp=$(curl -fsS -X POST http://127.0.0.1:80/api/links \
             -H "Content-Type: application/json" \
             -d '{"url":"https://example.com/load-test-target"}')
           code=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["code"])' "${create_resp}")
           python3 scripts/load_test_redirects.py "http://127.0.0.1:80/${code}" --rps 100 --duration 10
+          token=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["owner_token"])' "${create_resp}")
+          stats="http://127.0.0.1:80/api/links/${code}/stats"
+          for i in $(seq 1 15); do
+            total=$(curl -fsS -H "X-Owner-Token: ${token}" "${stats}" \
+              | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["human"]+d["crawler"])')
+            [ "${total}" = "1000" ] && break
+            sleep 1
+          done
+          echo "Counted visits (expected 1000): ${total}"
+          test "${total}" = "1000"
+
+          docker compose -f docker-compose.prod.yml stop redis
+          down=$(curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:80/${code}")
+          echo "Redirect with Redis stopped (expected 302): ${down}"
+          test "${down}" = "302"
+          docker compose -f docker-compose.prod.yml start redis
       - name: Dump prod compose logs on failure
         if: failure()
         run: |

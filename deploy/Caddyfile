@@ -16,7 +16,7 @@
 
     # SPA routes and preview pages (/{code}+)
     @web {
-        path / /account /account/ /manage/* /admin /admin/* /privacy /removal /assets/* /favicon* /index.html /*+
+        path / /account /account/ /manage/* /stats/* /admin /admin/* /privacy /removal /assets/* /favicon* /index.html /*+
     }
     handle @web {
         reverse_proxy web:80

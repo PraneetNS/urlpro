@@ -1,11 +1,13 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -13,6 +15,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    Uuid,
     func,
     text,
 )
@@ -406,3 +409,44 @@ class Variant(Base):
     destination_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
     )
+
+
+class ClickEvent(Base):
+    """One visit, kept for a limited time. Holds no IP address."""
+
+    __tablename__ = "click_events"
+    __table_args__ = (
+        CheckConstraint("kind IN ('human', 'preview', 'crawler')", name="ck_click_events_kind"),
+        Index("ix_click_events_occurred_at", "occurred_at"),
+        Index("ix_click_events_link_id", "link_id"),
+        Index("ix_click_events_destination_id", "destination_id"),
+    )
+
+    event_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    link_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
+    )
+    destination_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
+    )
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    kind: Mapped[str] = mapped_column(String(8), nullable=False)
+    country: Mapped[str | None] = mapped_column(String(2), nullable=True)
+    device: Mapped[str] = mapped_column(String(8), nullable=False)
+    referrer: Mapped[str | None] = mapped_column(String(253), nullable=True)
+    source: Mapped[str] = mapped_column(String(8), nullable=False)
+
+
+class DailyStat(Base):
+    """Clicks per link, UTC day and visitor kind, split by one dimension at a time."""
+
+    __tablename__ = "daily_stats"
+
+    link_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("links.id", ondelete="CASCADE"), primary_key=True
+    )
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(8), primary_key=True)
+    dimension: Mapped[str] = mapped_column(String(12), primary_key=True)
+    value: Mapped[str] = mapped_column(String(253), primary_key=True)
+    clicks: Mapped[int] = mapped_column(Integer, nullable=False)

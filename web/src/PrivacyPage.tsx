@@ -79,6 +79,15 @@ export function PrivacyPage() {
         </section>
 
         <section>
+          <h2 style={{ fontSize: "1rem", marginBottom: "0.35rem" }}>Click counts</h2>
+          <p style={{ margin: 0, color: "#334155" }}>
+            For each click we may store the time, country, device type, the name of the site you
+            came from and whether it looked like a person or a bot. We do not store your IP address
+            with it. Single clicks are deleted after 90 days and only daily totals are kept.
+          </p>
+        </section>
+
+        <section>
           <h2 style={{ fontSize: "1rem", marginBottom: "0.35rem" }}>
             Site owners &amp; robots.txt
           </h2>

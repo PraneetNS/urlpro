@@ -5,6 +5,7 @@ import { API_BASE_URL, rememberOwnerToken } from "./api";
 import { ManagePage } from "./ManagePage";
 import { PreviewPage } from "./PreviewPage";
 import { PrivacyPage } from "./PrivacyPage";
+import { StatsPage } from "./StatsPage";
 
 interface CreatedLink {
   code: string;
@@ -35,6 +36,10 @@ export function App() {
   const manageMatch = /^\/manage\/([A-Za-z0-9_-]+)\/?$/.exec(path);
   if (manageMatch) {
     return <ManagePage code={manageMatch[1]} />;
+  }
+  const statsMatch = /^\/stats\/([A-Za-z0-9_-]+)\/?$/.exec(path);
+  if (statsMatch) {
+    return <StatsPage code={statsMatch[1]} />;
   }
   const previewCode = parsePreviewCode(path);
   if (previewCode) {
