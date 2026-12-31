@@ -19,20 +19,8 @@ def _offline_rdap(_url: str) -> FetchResult:
     raise FetchError("offline test")
 
 
-def _offline_risk(
-    *,
-    target_url: str,
-    final_url: str,
-    redirect_count: int = 0,
-    html: str | None = None,
-) -> RiskAssessment:
-    return assess_risk(
-        target_url=target_url,
-        final_url=final_url,
-        redirect_count=redirect_count,
-        html=html,
-        rdap_fetch_fn=_offline_rdap,
-    )
+def _offline_risk(**kwargs) -> RiskAssessment:
+    return assess_risk(**kwargs, rdap_fetch_fn=_offline_rdap)
 
 
 @pytest.fixture
