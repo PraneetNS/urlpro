@@ -14,7 +14,7 @@ from app.analytics import referrer_host
 from app.config import Settings
 from app.hot_cache import EVENT_STREAM, CachedRedirect, HotCache
 from app.models import DailyStat, RiskCheck
-from tests.support import URL, Env
+from tests.support import PASSWORD, URL, Env
 
 NEW_URL = "https://example.org/new"
 DEAD_REDIS = "redis://127.0.0.1:1/0"
@@ -295,3 +295,16 @@ def test_stats_are_for_owners_and_keep_bots_apart(env: Env) -> None:
     assert stats["destinations"] == [{"value": URL, "clicks": 7}]
     assert stats["enabled"] is False
     assert env.client.get(path, params={"days": 366}, headers=headers).status_code == 422
+
+
+def test_deleting_an_account_clears_its_links_from_the_cache(
+    fast: Env, client: redis.Redis
+) -> None:
+    ada = fast.signed_in("ada@example.com")
+    code, _headers = fast.create(ada)
+    fast.client.get(f"/{code}")
+    assert _is_cached(client, code)
+    body = {"current_password": PASSWORD, "delete_links": True}
+    assert ada.post("/api/auth/delete", json=body).status_code == 204
+    assert not _is_cached(client, code)
+    assert fast.client.get(f"/{code}").status_code == 410

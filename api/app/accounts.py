@@ -14,6 +14,8 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.db import get_db
+from app.erasure import delete_account
+from app.hot_cache import HotCache
 from app.links import link_url, load_link_or_404
 from app.models import ApiToken, Link, User, UserSession
 from app.rate_limit import get_client_ip
@@ -37,6 +39,17 @@ Scope = Literal["links:read", "links:write", "stats:read", "domains", "webhooks"
 class CredentialsRequest(BaseModel):
     email: str
     password: str
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class DeleteAccountRequest(BaseModel):
+    current_password: str
+    # Has no default: what happens to the links must be a choice.
+    delete_links: bool
 
 
 class UserResponse(BaseModel):
@@ -188,7 +201,28 @@ def build_origin_check(cfg: Settings) -> Callable[[Request], None]:
     return check_origin
 
 
-def register_account_routes(app: FastAPI, cfg: Settings) -> None:
+def _check_new_password(password: str) -> None:
+    if not MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Password must be {MIN_PASSWORD_LENGTH} to {MAX_PASSWORD_LENGTH} characters.",
+        )
+
+
+def _confirm_password(db: Session, user: User, password: str) -> None:
+    """Ask for the password again, so an unlocked browser is not enough to take over."""
+    limits = [Limit("confirm_pw", str(user.id), 10, 900)]
+    retry_after = reserve_attempt(db, limits)
+    if retry_after is not None:
+        raise too_many_attempts(retry_after)
+    if len(password) > MAX_PASSWORD_LENGTH or not verify_password(password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="The current password is wrong."
+        )
+    refund_attempt(db, limits)
+
+
+def register_account_routes(app: FastAPI, cfg: Settings, cache: HotCache) -> None:
     check_origin = Depends(build_origin_check(cfg))
     secure_cookie = cfg.base_url.lower().startswith("https://")
 
@@ -235,13 +269,7 @@ def register_account_routes(app: FastAPI, cfg: Settings) -> None:
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Enter a valid email address.",
             )
-        if not MIN_PASSWORD_LENGTH <= len(payload.password) <= MAX_PASSWORD_LENGTH:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=(
-                    f"Password must be {MIN_PASSWORD_LENGTH} to {MAX_PASSWORD_LENGTH} characters."
-                ),
-            )
+        _check_new_password(payload.password)
         ip = client_subject(get_client_ip(request, cfg.trusted_proxy_list))
         retry_after = reserve_attempt(db, [Limit("register_ip", ip, 10, 3600)])
         if retry_after is not None:
@@ -308,6 +336,47 @@ def register_account_routes(app: FastAPI, cfg: Settings) -> None:
             SESSION_COOKIE, path="/api", secure=secure_cookie, httponly=True, samesite="strict"
         )
         return {"signed_out": True}
+
+    @app.post(
+        "/api/auth/password",
+        response_model=UserResponse,
+        dependencies=[check_origin],
+        tags=["accounts"],
+    )
+    def change_password(
+        payload: PasswordChangeRequest,
+        response: Response,
+        user: Annotated[User, Depends(require_session_user)],
+        db: Annotated[Session, Depends(get_db)],
+    ) -> UserResponse:
+        """Change the password and sign out every other browser."""
+        _check_new_password(payload.new_password)
+        _confirm_password(db, user, payload.current_password)
+        user.password_hash = hash_password(payload.new_password)
+        db.execute(delete(UserSession).where(UserSession.user_id == user.id))
+        _start_session(db, response, user)
+        return UserResponse(email=user.email)
+
+    @app.post(
+        "/api/auth/delete",
+        status_code=status.HTTP_204_NO_CONTENT,
+        dependencies=[check_origin],
+        tags=["accounts"],
+    )
+    def remove_account(
+        payload: DeleteAccountRequest,
+        user: Annotated[User, Depends(require_session_user)],
+        db: Annotated[Session, Depends(get_db)],
+    ) -> Response:
+        """Delete the account for good. This cannot be undone."""
+        _confirm_password(db, user, payload.current_password)
+        for key in delete_account(db, user, delete_links=payload.delete_links):
+            cache.purge(key)
+        response = Response(status_code=status.HTTP_204_NO_CONTENT)
+        response.delete_cookie(
+            SESSION_COOKIE, path="/api", secure=secure_cookie, httponly=True, samesite="strict"
+        )
+        return response
 
     @app.get("/api/auth/me", response_model=UserResponse, tags=["accounts"])
     def me(user: Annotated[User, Depends(require_session_user)]) -> UserResponse:

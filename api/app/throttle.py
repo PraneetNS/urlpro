@@ -34,6 +34,11 @@ class Limit:
     max_attempts: int
     window_seconds: int
 
+    def __post_init__(self) -> None:
+        # The key column holds 80 characters, 64 of them the hash. SQLite would not complain.
+        if len(self.scope) > 15:
+            raise ValueError(f"Limit scope {self.scope!r} is longer than 15 characters.")
+
     @property
     def key(self) -> str:
         digest = hashlib.sha256(self.subject.encode("utf-8")).hexdigest()

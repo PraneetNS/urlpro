@@ -227,6 +227,57 @@ describe("AccountPage", () => {
   });
 });
 
+describe("AccountPage security", () => {
+  async function openSignedIn(routes: Parameters<typeof serve>[0]) {
+    window.history.pushState({}, "", "/account");
+    serve({
+      "GET /api/auth/me": { body: { email: "ada@example.com" } },
+      "GET /api/auth/links": { body: [] },
+      ...routes,
+    });
+    render(<App />);
+    await screen.findByLabelText("Current password");
+  }
+
+  const type = (label: string, value: string) =>
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+
+  it("changes the password", async () => {
+    await openSignedIn({ "POST /api/auth/password": { body: { email: "ada@example.com" } } });
+    type("Current password", "old password");
+    type("New password", "new password");
+    fireEvent.click(screen.getByText("Save new password"));
+    expect(await screen.findByText(/Password changed/)).toBeInTheDocument();
+    expect(sent("POST")[0].body).toEqual({
+      current_password: "old password",
+      new_password: "new password",
+    });
+    expect(screen.getByLabelText("Current password")).toHaveValue("");
+  });
+
+  it("deletes the account only with the right password", async () => {
+    await openSignedIn({
+      "POST /api/auth/delete": (body: { current_password: string }) =>
+        body.current_password === "right"
+          ? { body: {} }
+          : { status: 403, body: { detail: "The current password is wrong." } },
+    });
+    fireEvent.click(screen.getByLabelText(/Keep them working/));
+    type("Password to confirm", "wrong");
+    fireEvent.click(screen.getByText("Delete my account"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The current password is wrong.");
+    fireEvent.click(screen.getByLabelText(/Delete them/));
+    type("Password to confirm", "right");
+    fireEvent.click(screen.getByText("Delete my account"));
+    expect(await screen.findByText("Your account has been deleted.")).toBeInTheDocument();
+    expect(screen.queryByText(/Signed in as/)).not.toBeInTheDocument();
+    expect(sent("POST").map((r) => r.body)).toEqual([
+      { current_password: "wrong", delete_links: false },
+      { current_password: "right", delete_links: true },
+    ]);
+  });
+});
+
 it("reads codes from links and round-trips local times", () => {
   for (const input of ["Ab12Cd3", " https://rcpt.example/Ab12Cd3 ", "rcpt.example/Ab12Cd3+"]) {
     expect(parseCode(input)).toBe("Ab12Cd3");

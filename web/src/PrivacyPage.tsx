@@ -69,7 +69,9 @@ export function PrivacyPage() {
           </h2>
           <p style={{ margin: 0, color: "#334155" }}>
             You can create links without an account. If you make one, we store your email address
-            and a hash of your password, and set one sign-in cookie that lasts up to 30 days.
+            and a hash of your password, and set one sign-in cookie that lasts up to 30 days. You
+            can delete your account on the account page. Copies in our database backups
+            disappear when those backups expire.
             Receipts does not snapshot URLs that contain tokens, keys, or secrets in query
             parameters or fragments. Owner tokens, link passwords and one-time codes are stored
             only as hashes. To stop password guessing we count attempts under a hash of the

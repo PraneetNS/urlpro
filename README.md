@@ -63,6 +63,10 @@ claimed it, can manage it at `/manage/{code}`:
 
 - **Clicks** are shown at `/stats/{code}`. People, chat previews and bots are counted apart.
 
+The account page can change the password, which signs out every other browser, and delete the
+account. The owner chooses whether links are erased or keep working without an owner. Links on
+custom domains always go, and blocked links stay blocked.
+
 There is no email service, so addresses are not verified and forgotten passwords cannot be reset.
 
 ## Pages, cards and threat feeds

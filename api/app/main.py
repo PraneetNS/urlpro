@@ -478,7 +478,7 @@ def create_app(
             content={"status": "ok", "service": "api", "database": "ok"},
         )
 
-    register_account_routes(app, cfg)
+    register_account_routes(app, cfg, cache)
     register_link_control_routes(app, cfg, cache)
     register_bio_page_routes(app, cfg)
     register_developer_routes(app, cfg, code_generator=code_generator, txt_lookup=txt_lookup)

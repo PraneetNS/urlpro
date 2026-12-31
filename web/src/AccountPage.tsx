@@ -16,6 +16,7 @@ export function AccountPage() {
   const [links, setLinks] = useState<OwnedLink[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [deleted, setDeleted] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -67,7 +68,12 @@ export function AccountPage() {
         </p>
       )}
 
-      {!loading && !email && <SignInForm onSignedIn={load} />}
+      {deleted && (
+        <p role="status" className="rcpt-saved">
+          Your account has been deleted.
+        </p>
+      )}
+      {!loading && !email && !deleted && <SignInForm onSignedIn={load} />}
       {email && (
         <>
           <p className="rcpt-meta">
@@ -104,6 +110,14 @@ export function AccountPage() {
               </article>
             ))}
           </section>
+          <PasswordForm />
+          <DeleteAccountForm
+            onDeleted={() => {
+              setEmail(null);
+              setLinks([]);
+              setDeleted(true);
+            }}
+          />
         </>
       )}
     </main>
@@ -242,6 +256,155 @@ function ClaimForm({ onClaimed }: { onClaimed: () => Promise<void> }) {
         )}
         <button type="submit" className="rcpt-btn">
           Claim link
+        </button>
+      </form>
+    </details>
+  );
+}
+
+function PasswordForm() {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setError(null);
+    setSaved(false);
+    try {
+      await api("/api/auth/password", {
+        method: "POST",
+        body: { current_password: current, new_password: next },
+      });
+      setCurrent("");
+      setNext("");
+      setSaved(true);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  return (
+    <details className="rcpt-card">
+      <summary>Change password</summary>
+      <form onSubmit={submit} className="rcpt-form">
+        <label>
+          Current password
+          <input
+            className="rcpt-input"
+            type="password"
+            autoComplete="current-password"
+            required
+            maxLength={256}
+            value={current}
+            onChange={(e) => setCurrent(e.target.value)}
+          />
+        </label>
+        <label>
+          New password
+          <input
+            className="rcpt-input"
+            type="password"
+            autoComplete="new-password"
+            required
+            minLength={10}
+            maxLength={256}
+            value={next}
+            onChange={(e) => setNext(e.target.value)}
+          />
+        </label>
+        <p className="rcpt-meta">
+          At least 10 characters. This signs you out everywhere else. API tokens keep working; you
+          can revoke them under <a href="/developer">developer settings</a>.
+        </p>
+        {error && (
+          <p role="alert" className="rcpt-error">
+            {error}
+          </p>
+        )}
+        {saved && (
+          <p role="status" className="rcpt-saved">
+            Password changed. Other browsers have been signed out.
+          </p>
+        )}
+        <button type="submit" className="rcpt-btn">
+          Save new password
+        </button>
+      </form>
+    </details>
+  );
+}
+
+function DeleteAccountForm({ onDeleted }: { onDeleted: () => void }) {
+  const [password, setPassword] = useState("");
+  const [choice, setChoice] = useState<"keep" | "delete" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setError(null);
+    try {
+      await api("/api/auth/delete", {
+        method: "POST",
+        body: { current_password: password, delete_links: choice === "delete" },
+      });
+      onDeleted();
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  return (
+    <details className="rcpt-card">
+      <summary>Delete account</summary>
+      <form onSubmit={submit} className="rcpt-form">
+        <p className="rcpt-meta">
+          This removes your email address, link pages, API tokens, webhooks and custom domains.
+          Links on your custom domains stop working. It cannot be undone.
+        </p>
+        <fieldset className="rcpt-fieldset">
+          <legend>Your other links</legend>
+          <label className="rcpt-choice">
+            <input
+              type="radio"
+              name="links"
+              required
+              checked={choice === "keep"}
+              onChange={() => setChoice("keep")}
+            />
+            Keep them working. Only their owner tokens can still change them.
+          </label>
+          <label className="rcpt-choice">
+            <input
+              type="radio"
+              name="links"
+              required
+              checked={choice === "delete"}
+              onChange={() => setChoice("delete")}
+            />
+            Delete them with their snapshots and click counts.
+          </label>
+        </fieldset>
+        <label>
+          Password to confirm
+          <input
+            className="rcpt-input"
+            type="password"
+            autoComplete="current-password"
+            required
+            maxLength={256}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </label>
+        {error && (
+          <p role="alert" className="rcpt-error">
+            {error}
+          </p>
+        )}
+        <button type="submit" className="rcpt-btn rcpt-btn-danger">
+          Delete my account
         </button>
       </form>
     </details>
