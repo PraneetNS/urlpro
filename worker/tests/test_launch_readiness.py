@@ -1,0 +1,86 @@
+"""Tests for Phase 6 worker launch readiness: prod config, real bot UA, JSON logs, alerts."""
+
+from __future__ import annotations
+
+import json
+import logging
+
+import pytest
+
+from worker.alerts import AlertNotifier
+from worker.config import WorkerSettings
+from worker.fetcher import get_user_agent
+from worker.logging_utils import JsonLogFormatter
+
+
+def test_worker_production_config_refuses_default_db_password_and_invalid_bot_url() -> None:
+    bad_db = WorkerSettings(
+        app_env="production",
+        database_url="postgresql+psycopg://receipts:receipts@db:5432/receipts",
+        bot_contact_url="https://links.example.com/privacy",
+    )
+    with pytest.raises(ValueError, match="DATABASE_URL"):
+        bad_db.validate_production_config()
+
+    bad_bot = WorkerSettings(
+        app_env="production",
+        database_url="postgresql+psycopg://u:super-strong-db-pass-99@db:5432/db",
+        bot_contact_url="https://receipts.invalid/bot",
+    )
+    with pytest.raises(ValueError, match="BOT_CONTACT_URL"):
+        bad_bot.validate_production_config()
+
+    good = WorkerSettings(
+        app_env="production",
+        database_url="postgresql+psycopg://u:super-strong-db-pass-99@db:5432/db",
+        bot_contact_url="https://links.example.com/privacy",
+    )
+    good.validate_production_config()
+
+
+def test_bot_user_agent_is_configurable_and_never_uses_receipts_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("BOT_CONTACT_URL", raising=False)
+    default_ua = get_user_agent()
+    assert "receipts.invalid" not in default_ua.lower()
+    assert default_ua.startswith("ReceiptsBot/")
+
+    monkeypatch.setenv("BOT_CONTACT_URL", "https://links.example.com/privacy")
+    configured_ua = get_user_agent()
+    assert "https://links.example.com/privacy" in configured_ua
+    assert "receipts.invalid" not in configured_ua.lower()
+
+
+def test_worker_json_logs_redact_tokens_and_alert_notifier_throttles() -> None:
+    formatter = JsonLogFormatter(service="worker")
+    rec = logging.LogRecord(
+        name="receipts.worker",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg="Error fetching https://example.com?api_key=sec_123 with Bearer tok_456",
+        args=(),
+        exc_info=None,
+    )
+    out = formatter.format(rec)
+    parsed = json.loads(out)
+    assert parsed["service"] == "worker"
+    assert "sec_123" not in out
+    assert "tok_456" not in out
+
+    sent: list[dict[str, object]] = []
+    clock = [10.0]
+    notifier = AlertNotifier(
+        "https://hooks.example.com/worker",
+        service="worker",
+        cooldown_seconds=30.0,
+        post_fn=lambda _u, body: sent.append(json.loads(body.decode("utf-8"))),
+        clock=lambda: clock[0],
+    )
+    assert notifier.notify("worker_err", "Crash token=hidden99") is True
+    assert notifier.notify("worker_err", "Crash again") is False
+    clock[0] += 35.0
+    assert notifier.notify("worker_err", "Crash later") is True
+    assert len(sent) == 2
+    assert "hidden99" not in str(sent[0]["message"])

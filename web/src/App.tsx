@@ -1,6 +1,7 @@
 import { FormEvent, useState } from "react";
 import { AdminPage } from "./AdminPage";
 import { PreviewPage } from "./PreviewPage";
+import { PrivacyPage } from "./PrivacyPage";
 
 interface CreatedLink {
   code: string;
@@ -19,10 +20,14 @@ function parsePreviewCode(pathname: string): string | null {
 }
 
 export function App() {
-  if (window.location.pathname === "/admin" || window.location.pathname === "/admin/") {
+  const path = window.location.pathname;
+  if (path === "/admin" || path === "/admin/") {
     return <AdminPage />;
   }
-  const previewCode = parsePreviewCode(window.location.pathname);
+  if (path === "/privacy" || path === "/privacy/" || path === "/removal" || path === "/removal/") {
+    return <PrivacyPage />;
+  }
+  const previewCode = parsePreviewCode(path);
   if (previewCode) {
     return <PreviewPage code={previewCode} />;
   }
@@ -177,7 +182,8 @@ function CreateLinkPage() {
       )}
 
       <footer className="rcpt-footer">
-        Snapshots record what our server saw at a given time.
+        Snapshots record what our server saw at a given time.{" "}
+        <a href="/privacy">Privacy &amp; removal contact</a>
       </footer>
     </main>
   );

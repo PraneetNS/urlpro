@@ -8,10 +8,26 @@ DEFAULT_BLOCKED_SHORTENERS = (
     "rebrand.ly,cutt.ly,rb.gy,shorturl.at,tiny.cc,bl.ink,lnkd.in,short.io"
 )
 
+_WEAK_SECRETS: frozenset[str] = frozenset(
+    {
+        "",
+        "receipts",
+        "postgres",
+        "password",
+        "admin",
+        "changeme",
+        "secret",
+        "test",
+        "replace_with_strong_random_password",
+        "replace_with_strong_random_admin_token",
+    }
+)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
+    app_env: str = "development"
     database_url: str = "postgresql+psycopg://receipts:receipts@localhost:5432/receipts"
     base_url: str = "http://localhost:8000"
     web_base_url: str = "http://localhost:5173"
@@ -20,8 +36,15 @@ class Settings(BaseSettings):
     blocked_shortener_domains: str = DEFAULT_BLOCKED_SHORTENERS
     rate_limit_create_requests: int = 10
     rate_limit_create_window_seconds: int = 60
+    rate_limit_report_requests: int = 10
+    rate_limit_report_window_seconds: int = 60
+    rate_limit_admin_requests: int = 10
+    rate_limit_admin_window_seconds: int = 60
     trusted_proxies: str = ""
     admin_token: str = ""
+    removal_contact_email: str = ""
+    bot_contact_url: str = ""
+    alert_webhook_url: str = ""
 
     @property
     def cors_origin_list(self) -> list[str]:
@@ -46,6 +69,35 @@ class Settings(BaseSettings):
     @property
     def trusted_proxy_list(self) -> list[str]:
         return [p.strip() for p in self.trusted_proxies.split(",") if p.strip()]
+
+    def validate_production_config(self) -> None:
+        """Refuse to start in production without real secrets and contacts."""
+        if self.app_env.strip().lower() != "production":
+            return
+
+        errors: list[str] = []
+        parsed_db = urlparse(self.database_url)
+        db_pw = (parsed_db.password or "").strip()
+        if db_pw.lower() in _WEAK_SECRETS or len(db_pw) < 12:
+            errors.append(
+                "DATABASE_URL must use a strong non-default password (>= 12 chars) in production."
+            )
+
+        token = self.admin_token.strip()
+        if token.lower() in _WEAK_SECRETS or len(token) < 16:
+            errors.append("ADMIN_TOKEN must be a strong non-default secret (>= 16 chars).")
+
+        if not self.trusted_proxy_list:
+            errors.append("TRUSTED_PROXIES must be configured in production.")
+
+        if not self.removal_contact_email.strip() or ".invalid" in self.removal_contact_email:
+            errors.append("REMOVAL_CONTACT_EMAIL must be set to a real address in production.")
+
+        if self.bot_contact_url and ".invalid" in self.bot_contact_url.lower():
+            errors.append("BOT_CONTACT_URL must not use a .invalid address in production.")
+
+        if errors:
+            raise ValueError("Invalid production configuration: " + " ".join(errors))
 
 
 @lru_cache

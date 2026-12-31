@@ -1,0 +1,29 @@
+{$SITE_DOMAIN} {
+    encode zstd gzip
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    # API & health routes
+    @api path /health /api /api/*
+    handle @api {
+        reverse_proxy api:8000
+    }
+
+    # SPA routes and preview pages (/{code}+)
+    @web {
+        path / /admin /admin/* /privacy /removal /assets/* /favicon* /index.html /*+
+    }
+    handle @web {
+        reverse_proxy web:80
+    }
+
+    # Short link redirects (/{code})
+    handle {
+        reverse_proxy api:8000
+    }
+}

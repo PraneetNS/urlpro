@@ -1,0 +1,110 @@
+import { useEffect, useState } from "react";
+
+interface PublicInfo {
+  removal_contact_email: string;
+  bot_contact_url: string;
+}
+
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "http://localhost:8000";
+const FALLBACK_REMOVAL_EMAIL =
+  (import.meta.env.VITE_REMOVAL_EMAIL as string | undefined) ?? "";
+
+export function PrivacyPage() {
+  const [info, setInfo] = useState<PublicInfo>({
+    removal_contact_email: FALLBACK_REMOVAL_EMAIL,
+    bot_contact_url: "",
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch(`${API_BASE_URL.replace(/\/$/, "")}/api/info`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: PublicInfo | null) => {
+        if (!cancelled && data) {
+          setInfo({
+            removal_contact_email: data.removal_contact_email || FALLBACK_REMOVAL_EMAIL,
+            bot_contact_url: data.bot_contact_url || "",
+          });
+        }
+      })
+      .catch(() => {
+        // Keep fallback contact email if API is unavailable.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const contactEmail = info.removal_contact_email.trim();
+
+  return (
+    <main className="rcpt-container">
+      <header className="rcpt-header">
+        <a href="/" className="rcpt-brand">
+          Receipts
+        </a>
+        <a href="/" className="rcpt-btn">
+          Create link
+        </a>
+      </header>
+
+      <article className="rcpt-card" style={{ display: "grid", gap: "0.75rem" }}>
+        <h1 className="rcpt-title" style={{ margin: 0 }}>
+          Privacy &amp; Removal Contact
+        </h1>
+
+        <section>
+          <h2 style={{ fontSize: "1rem", marginBottom: "0.35rem" }}>What Receipts records</h2>
+          <p style={{ margin: 0, color: "#334155" }}>
+            When a short link is created, Receipts fetches the public destination page and stores
+            what our server saw at that time. Full snapshot text stays private; public receipt
+            pages only display short changed excerpts (up to 200 characters) and carry{" "}
+            <code>noindex</code> tags.
+          </p>
+        </section>
+
+        <section>
+          <h2 style={{ fontSize: "1rem", marginBottom: "0.35rem" }}>
+            Sensitive URLs &amp; accounts
+          </h2>
+          <p style={{ margin: 0, color: "#334155" }}>
+            Receipts does not require user accounts and does not snapshot URLs that contain
+            tokens, keys, or secrets in query parameters or fragments. Owner tokens are shown
+            once at link creation and only their cryptographic hash is stored.
+          </p>
+        </section>
+
+        <section>
+          <h2 style={{ fontSize: "1rem", marginBottom: "0.35rem" }}>
+            Site owners &amp; robots.txt
+          </h2>
+          <p style={{ margin: 0, color: "#334155" }}>
+            Scheduled re-checks honour <code>robots.txt</code>. Pages can differ by place, device,
+            or visitor, so Receipts describes what our server saw and never claims legal proof.
+          </p>
+        </section>
+
+        <section id="removal">
+          <h2 style={{ fontSize: "1rem", marginBottom: "0.35rem" }}>Removal contact</h2>
+          <p style={{ margin: 0, color: "#334155" }}>
+            If you are a site owner or need a short link or receipt removed, use the{" "}
+            <strong>Report</strong> button on the link&apos;s preview page (<code>/&#123;code&#125;+</code>)
+            or contact our removal team directly
+            {contactEmail ? (
+              <>
+                {" "}
+                at{" "}
+                <a href={`mailto:${contactEmail}`} style={{ fontWeight: 600 }}>
+                  {contactEmail}
+                </a>
+                .
+              </>
+            ) : (
+              "."
+            )}
+          </p>
+        </section>
+      </article>
+    </main>
+  );
+}

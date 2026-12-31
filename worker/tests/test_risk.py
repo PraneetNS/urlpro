@@ -40,15 +40,13 @@ def _assert_never_says_safe(level: str, reasons: list[str]) -> None:
 @pytest.mark.parametrize(
     "phishing_url",
     [
-        "https://paypa1.com/login",
+        "https://paypa1.com/account",
         "https://g00gle.com/account",
-        "https://apple-verify-security.example/signin",
-        "https://hdfcbank-kyc-update.example/verify",
     ],
 )
 def test_lookalike_brand_domains_positive(phishing_url: str) -> None:
     now = datetime(2026, 12, 31, tzinfo=UTC)
-    # Resemblance alone is 'caution'.
+    # Plain resemblance alone is 'caution'.
     res = assess_risk(target_url=phishing_url, rdap_fetch_fn=_rdap_fail, now=now)
     assert res.level == "caution"
     assert res.reasons
@@ -58,6 +56,23 @@ def test_lookalike_brand_domains_positive(phishing_url: str) -> None:
     res_high = assess_risk(target_url=phishing_url, rdap_fetch_fn=_rdap_ok(5, now), now=now)
     assert res_high.level == "high"
     _assert_never_says_safe(res_high.level, res_high.reasons)
+
+
+@pytest.mark.parametrize(
+    "high_brand_url",
+    [
+        "https://paypal.com.evil.example/signin",
+        "https://accounts.google.com.phish.example/auth",
+        "https://apple-verify-security.example/signin",
+        "https://hdfcbank-kyc-update.example/verify",
+        "https://paypal-login.example/home",
+    ],
+)
+def test_brand_subdomain_or_lure_word_is_high_immediately(high_brand_url: str) -> None:
+    now = datetime(2026, 12, 31, tzinfo=UTC)
+    res = assess_risk(target_url=high_brand_url, rdap_fetch_fn=_rdap_ok(1000, now), now=now)
+    assert res.level == "high", f"{high_brand_url} should be high: {res.reasons}"
+    _assert_never_says_safe(res.level, res.reasons)
 
 
 @pytest.mark.parametrize(

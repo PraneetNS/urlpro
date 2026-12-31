@@ -211,3 +211,136 @@ jobs:
       - name: Tear down stack
         if: always()
         run: docker compose down -v
+
+  launch-readiness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify production Compose refuses missing secrets
+        run: |
+          if docker compose -f docker-compose.prod.yml config >/dev/null 2>&1; then
+            echo "ERROR: docker-compose.prod.yml accepted empty secrets!"
+            exit 1
+          fi
+          echo "Confirmed: docker-compose.prod.yml refuses to start without required secrets."
+      - name: Start production Compose stack on single origin (ports 80 & 443 only)
+        env:
+          SITE_DOMAIN: ":80"
+          BASE_URL: http://127.0.0.1
+          WEB_BASE_URL: http://127.0.0.1
+          CORS_ORIGINS: http://127.0.0.1
+          OWN_DOMAINS: receipts-prod.example
+          POSTGRES_USER: receipts_prod
+          POSTGRES_PASSWORD: prod-ci-strong-db-password-9876
+          POSTGRES_DB: receipts_prod
+          ADMIN_TOKEN: prod-ci-strong-admin-token-987654
+          REMOVAL_CONTACT_EMAIL: abuse@example.com
+          BOT_CONTACT_URL: https://example.com/privacy
+          API_WORKERS: "4"
+        run: |
+          docker compose -f docker-compose.prod.yml up --build -d
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:80/health > /tmp/prod_health.json 2>/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+          cat /tmp/prod_health.json
+          grep -q '"database":"ok"' /tmp/prod_health.json
+      - name: Verify published Docker ports are ONLY 80 and 443 (external port scan)
+        env:
+          SITE_DOMAIN: ":80"
+          POSTGRES_USER: receipts_prod
+          POSTGRES_PASSWORD: prod-ci-strong-db-password-9876
+          POSTGRES_DB: receipts_prod
+          ADMIN_TOKEN: prod-ci-strong-admin-token-987654
+          REMOVAL_CONTACT_EMAIL: abuse@example.com
+          BOT_CONTACT_URL: https://example.com/privacy
+        run: |
+          python3 - <<'PY'
+          import json, socket, subprocess
+
+          out = subprocess.check_output(
+              ["docker", "compose", "-f", "docker-compose.prod.yml", "ps", "--format", "json"],
+              text=True,
+          )
+          published = set()
+          for line in out.strip().splitlines():
+              if not line.strip():
+                  continue
+              svc = json.loads(line)
+              for pub in svc.get("Publishers") or []:
+                  port = pub.get("PublishedPort")
+                  if port:
+                      published.add(int(port))
+          print("Published host ports from docker-compose.prod.yml:", sorted(published))
+          assert published == {80, 443}, f"Expected only {{80, 443}}, got {published}"
+
+          # Verify internal ports (5432, 8000, 5173) are NOT reachable on localhost
+          for closed_port in (5432, 8000, 5173):
+              with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                  s.settimeout(0.5)
+                  rc = s.connect_ex(("127.0.0.1", closed_port))
+                  assert rc != 0, f"Port {closed_port} must not be published!"
+          print("Verified: only ports 80 and 443 are published; 5432, 8000, 5173 are closed.")
+          PY
+      - name: Verify built web static assets, privacy page, and admin metrics
+        env:
+          ADMIN_TOKEN: prod-ci-strong-admin-token-987654
+        run: |
+          curl -fsS http://127.0.0.1:80/ | grep -q '<title>Receipts</title>'
+          curl -fsS http://127.0.0.1:80/privacy | grep -q '<title>Receipts</title>'
+          curl -fsS http://127.0.0.1:80/api/info | grep -q 'abuse@example.com'
+          curl -fsS -H "Authorization: Bearer ${ADMIN_TOKEN}" http://127.0.0.1:80/api/admin/metrics | grep -q '"jobs_pending"'
+      - name: Test PostgreSQL backup and restore
+        env:
+          SITE_DOMAIN: ":80"
+          POSTGRES_USER: receipts_prod
+          POSTGRES_PASSWORD: prod-ci-strong-db-password-9876
+          POSTGRES_DB: receipts_prod
+          ADMIN_TOKEN: prod-ci-strong-admin-token-987654
+          REMOVAL_CONTACT_EMAIL: abuse@example.com
+          BOT_CONTACT_URL: https://example.com/privacy
+        run: |
+          create_resp=$(curl -fsS -X POST http://127.0.0.1:80/api/links \
+            -H "Content-Type: application/json" \
+            -d '{"url":"https://example.com/backup-restore-check"}')
+          code=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["code"])' "${create_resp}")
+          echo "Created link before backup: ${code}"
+
+          chmod +x scripts/backup_db.sh scripts/restore_db.sh
+          backup_file=$(./scripts/backup_db.sh | tail -n 1)
+          echo "Backup file: ${backup_file}"
+
+          # Delete all links to prove restore recovers data.
+          docker compose -f docker-compose.prod.yml exec -T db \
+            psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c "TRUNCATE TABLE links CASCADE;"
+          gone=$(curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:80/${code}")
+          echo "Status after truncate (expected 404): ${gone}"
+          test "${gone}" = "404"
+
+          ./scripts/restore_db.sh "${backup_file}"
+          restored=$(curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:80/${code}")
+          echo "Status after restore (expected 302): ${restored}"
+          test "${restored}" = "302"
+      - name: Load test redirects at 100 requests per second
+        run: |
+          create_resp=$(curl -fsS -X POST http://127.0.0.1:80/api/links \
+            -H "Content-Type: application/json" \
+            -d '{"url":"https://example.com/load-test-target"}')
+          code=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["code"])' "${create_resp}")
+          python3 scripts/load_test_redirects.py "http://127.0.0.1:80/${code}" --rps 100 --duration 10
+      - name: Dump prod compose logs on failure
+        if: failure()
+        run: |
+          SITE_DOMAIN=":80" POSTGRES_USER=receipts_prod POSTGRES_PASSWORD=prod-ci-strong-db-password-9876 \
+          POSTGRES_DB=receipts_prod ADMIN_TOKEN=prod-ci-strong-admin-token-987654 \
+          REMOVAL_CONTACT_EMAIL=abuse@example.com BOT_CONTACT_URL=https://example.com/privacy \
+          docker compose -f docker-compose.prod.yml logs --no-color
+      - name: Tear down production stack
+        if: always()
+        run: |
+          SITE_DOMAIN=":80" POSTGRES_USER=receipts_prod POSTGRES_PASSWORD=prod-ci-strong-db-password-9876 \
+          POSTGRES_DB=receipts_prod ADMIN_TOKEN=prod-ci-strong-admin-token-987654 \
+          REMOVAL_CONTACT_EMAIL=abuse@example.com BOT_CONTACT_URL=https://example.com/privacy \
+          docker compose -f docker-compose.prod.yml down -v

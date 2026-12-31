@@ -8,11 +8,11 @@ from urllib.parse import urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 from worker.fetcher import (
-    USER_AGENT,
     FetchError,
     FetchResult,
     FetchStatusError,
     fetch_url,
+    get_user_agent,
 )
 
 RobotsDecision = Literal["allow", "disallow", "skip_round"]
@@ -46,6 +46,6 @@ def check_robots_txt(
 
     parser = RobotFileParser()
     parser.parse(res.text.splitlines())
-    if parser.can_fetch(USER_AGENT, target_url):
+    if parser.can_fetch(get_user_agent(), target_url):
         return "allow"
     return "disallow"

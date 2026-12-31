@@ -15,12 +15,27 @@ interface AdminReport {
   resolved: boolean;
 }
 
+interface AdminMetrics {
+  jobs_pending: number;
+  jobs_running: number;
+  jobs_failed: number;
+  jobs_completed: number;
+  stale_running_jobs: number;
+  oldest_pending_age_seconds: number | null;
+  links_total: number;
+  links_active: number;
+  links_dead: number;
+  links_blocked: number;
+  open_reports: number;
+}
+
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "http://localhost:8000";
 
 export function AdminPage() {
   const [token, setToken] = useState("");
   const [authenticatedToken, setAuthenticatedToken] = useState<string | null>(null);
   const [reports, setReports] = useState<AdminReport[]>([]);
+  const [metrics, setMetrics] = useState<AdminMetrics | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -57,6 +72,12 @@ export function AdminPage() {
       const data = (await res.json()) as AdminReport[];
       setAuthenticatedToken(adminToken);
       setReports(data);
+      const metricsRes = await fetch(`${API_BASE_URL.replace(/\/$/, "")}/api/admin/metrics`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      }).catch(() => null);
+      if (metricsRes && metricsRes.ok) {
+        setMetrics((await metricsRes.json()) as AdminMetrics);
+      }
     } catch (err: unknown) {
       setAuthenticatedToken(null);
       setError(err instanceof Error ? err.message : "Could not load reports.");
@@ -130,6 +151,23 @@ export function AdminPage() {
         </form>
       ) : (
         <section aria-label="Open reports">
+          {metrics && (
+            <section aria-label="Job queue monitoring" className="rcpt-card">
+              <div className="rcpt-meta" style={{ fontWeight: 600, marginBottom: "0.35rem" }}>
+                Job queue &amp; system status
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))", gap: "0.5rem", fontSize: "0.85rem" }}>
+                <div>Pending: <strong>{metrics.jobs_pending}</strong></div>
+                <div>Running: <strong>{metrics.jobs_running}</strong></div>
+                <div>Failed: <strong>{metrics.jobs_failed}</strong></div>
+                <div>Stale locks: <strong>{metrics.stale_running_jobs}</strong></div>
+                <div>Active links: <strong>{metrics.links_active}</strong></div>
+                <div>Blocked: <strong>{metrics.links_blocked}</strong></div>
+                <div>Dead: <strong>{metrics.links_dead}</strong></div>
+                <div>Open reports: <strong>{metrics.open_reports}</strong></div>
+              </div>
+            </section>
+          )}
           <div className="rcpt-header">
             <h1 className="rcpt-title" style={{ margin: 0 }}>
               Open reports ({reports.length})

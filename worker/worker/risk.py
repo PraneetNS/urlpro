@@ -91,6 +91,33 @@ _MULTI_PART_TLDS: frozenset[str] = frozenset(
     {"co.in", "co.uk", "org.uk", "ac.uk", "com.au", "co.jp", "com.br", "co.nz", "gov.in", "org.in"}
 )
 
+_BRAND_LURE_WORDS: frozenset[str] = frozenset(
+    {
+        "login",
+        "logon",
+        "signin",
+        "verify",
+        "verification",
+        "kyc",
+        "secure",
+        "security",
+        "update",
+        "account",
+        "support",
+        "billing",
+        "recover",
+        "recovery",
+        "auth",
+        "authenticate",
+        "reset",
+        "confirm",
+        "unlock",
+        "wallet",
+        "password",
+        "banking",
+    }
+)
+
 # Common Latin/Cyrillic/Greek homoglyph and leetspeak folding for look-alike checks.
 _CONFUSABLE_MAP: dict[str, str] = str.maketrans(
     {
@@ -173,8 +200,34 @@ def _decode_punycode_host(hostname: str) -> tuple[bool, str]:
     return True, decoded
 
 
-def _check_lookalike_brand(hostname: str) -> tuple[str | None, str | None]:
-    """Match whole domain labels or hyphen-separated words (never substrings) against brands."""
+def _contains_official_domain_as_subdomain(
+    decoded_host: str, official_domains: frozenset[str]
+) -> str | None:
+    """Return official domain if it appears as a subdomain of another host."""
+    labels = [p for p in decoded_host.lower().rstrip(".").split(".") if p]
+    if len(labels) < 3:
+        return None
+    skel_labels = [_skeleton(p) for p in labels]
+    # Only check prefix labels (exclude the final registrable domain itself).
+    prefix_joined = ".".join(skel_labels[:-1])
+    for official in official_domains:
+        if (
+            prefix_joined == official
+            or prefix_joined.startswith(f"{official}.")
+            or prefix_joined.endswith(f".{official}")
+            or f".{official}." in prefix_joined
+        ):
+            return official
+    return None
+
+
+def _check_lookalike_brand(hostname: str) -> tuple[str | None, str | None, bool]:
+    """Match whole domain labels or hyphen-separated words (never substrings) against brands.
+
+    Returns (brand, reason, is_high_signal).
+    High when an official brand domain appears as a subdomain of another domain, or when a
+    brand word is combined with high-risk lure words (login, verify, kyc, secure, update, ...).
+    """
     host = hostname.lower().rstrip(".")
     _has_puny, decoded_host = _decode_punycode_host(host)
 
@@ -186,19 +239,40 @@ def _check_lookalike_brand(hostname: str) -> tuple[str | None, str | None]:
         if "-" in label:
             tokens.extend(part for part in label.split("-") if part)
     token_skels = [_skeleton(tok) for tok in dict.fromkeys(tokens) if tok]
+    has_lure_word = any(tok in _BRAND_LURE_WORDS for tok in token_skels)
 
     for brand, official_domains in BRAND_OFFICIAL_DOMAINS.items():
         if _is_official_domain(host, official_domains) or _is_official_domain(
             decoded_host, official_domains
         ):
-            return None, None
+            return None, None, False
+
+        embedded_official = _contains_official_domain_as_subdomain(decoded_host, official_domains)
+        if embedded_official is not None:
+            return (
+                brand,
+                f"Domain '{host}' embeds official domain '{embedded_official}' "
+                f"as a subdomain of an unofficial host.",
+                True,
+            )
 
         if len(brand) < 4:
             continue
 
         # 1) Whole label or hyphen-separated word exact match (including homoglyph folding)
         if any(skel == brand for skel in token_skels):
-            return brand, f"Domain '{host}' resembles the '{brand}' brand on an unofficial host."
+            if has_lure_word:
+                return (
+                    brand,
+                    f"Domain '{host}' combines '{brand}' with login/verification lure terms "
+                    f"on an unofficial host.",
+                    True,
+                )
+            return (
+                brand,
+                f"Domain '{host}' resembles the '{brand}' brand on an unofficial host.",
+                False,
+            )
 
         # 2) Close typosquatting distance on a whole label or hyphen-separated word
         max_dist = 1 if len(brand) < 7 else 2
@@ -207,9 +281,20 @@ def _check_lookalike_brand(hostname: str) -> tuple[str | None, str | None]:
                 continue
             dist = DamerauLevenshtein.distance(skel, brand)
             if 0 < dist <= max_dist:
-                return brand, f"Domain '{host}' closely resembles the '{brand}' brand domain."
+                if has_lure_word:
+                    return (
+                        brand,
+                        f"Domain '{host}' combines a '{brand}' look-alike with "
+                        f"login/verification lure terms.",
+                        True,
+                    )
+                return (
+                    brand,
+                    f"Domain '{host}' closely resembles the '{brand}' brand domain.",
+                    False,
+                )
 
-    return None, None
+    return None, None, False
 
 
 class _PasswordFormParser(HTMLParser):
@@ -306,9 +391,12 @@ def assess_url_risk(target_url: str) -> RiskAssessment:
                 caution_reasons.append(
                     f"Domain '{host}' uses punycode (xn--) internationalized encoding."
                 )
-            _brand, brand_reason = _check_lookalike_brand(host)
+            _brand, brand_reason, brand_is_high = _check_lookalike_brand(host)
             if brand_reason:
-                caution_reasons.append(brand_reason)
+                if brand_is_high:
+                    high_reasons.append(brand_reason)
+                else:
+                    caution_reasons.append(brand_reason)
 
     reasons = high_reasons + caution_reasons
     if high_reasons or len(caution_reasons) >= 2:
@@ -360,14 +448,17 @@ def assess_risk(
             )
             break
 
-    # Rule 3: Look-alike brand domain (resemblance alone = caution; high only with another signal)
+    # Rule 3: Look-alike brand domain (resemblance alone = caution; high if subdomain/lure/2nd sig)
     for host in hosts_to_check:
         if _is_ip_literal(host):
             continue
-        _brand, brand_reason = _check_lookalike_brand(host)
+        _brand, brand_reason, brand_is_high = _check_lookalike_brand(host)
         if brand_reason:
             has_brand_resemblance = True
-            caution_reasons.append(brand_reason)
+            if brand_is_high:
+                high_reasons.append(brand_reason)
+            else:
+                caution_reasons.append(brand_reason)
             break
 
     # Rule 4: Very new domain via RDAP (failed RDAP = 'unknown', never risk)

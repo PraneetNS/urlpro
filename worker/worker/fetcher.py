@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import ipaddress
+import os
 import socket
 import threading
 import zlib
@@ -30,7 +31,16 @@ ALLOWED_CONTENT_TYPES: frozenset[str] = frozenset(
 )
 RDAP_CONTENT_TYPES: frozenset[str] = frozenset({"application/rdap+json", "application/json"})
 REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
-USER_AGENT: str = "ReceiptsBot/0.1 (+https://receipts.invalid/bot)"
+USER_AGENT_PREFIX: str = "ReceiptsBot/0.1"
+
+
+def get_user_agent(contact_url: str | None = None) -> str:
+    """Build bot User-Agent using configurable BOT_CONTACT_URL (no .invalid placeholder)."""
+    val = contact_url if contact_url is not None else os.environ.get("BOT_CONTACT_URL", "")
+    raw = val.strip()
+    if raw:
+        return f"{USER_AGENT_PREFIX} (+{raw})"
+    return USER_AGENT_PREFIX
 
 _BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
     {
@@ -553,7 +563,7 @@ async def fetch_url_async(
                 )
                 headers = {
                     "Host": host_header,
-                    "User-Agent": USER_AGENT,
+                    "User-Agent": get_user_agent(),
                     "Accept": accept_header,
                     "Accept-Encoding": "gzip, deflate, identity",
                 }

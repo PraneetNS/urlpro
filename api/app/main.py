@@ -1,18 +1,22 @@
 import hmac
+import logging
+import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.alerts import AlertNotifier
 from app.config import Settings, get_settings
 from app.db import check_db_connection, get_db
+from app.logging_utils import configure_structured_logging
 from app.models import Change, Job, Link, NetChange, Report, RiskCheck, Snapshot
 from app.notice import (
     NoticeChangeItem,
@@ -29,6 +33,9 @@ from app.security import (
 )
 from app.url_risk import assess_url_risk
 from app.validation import URLValidationError, detect_sensitive_url_reason, validate_target_url
+
+configure_structured_logging("api")
+logger = logging.getLogger("receipts.api")
 
 MAX_CODE_GENERATION_ATTEMPTS = 8
 
@@ -109,6 +116,25 @@ class AdminReportItem(BaseModel):
     reason: str
     created_at: datetime
     resolved: bool
+
+
+class AdminMetricsResponse(BaseModel):
+    jobs_pending: int
+    jobs_running: int
+    jobs_failed: int
+    jobs_completed: int
+    stale_running_jobs: int
+    oldest_pending_age_seconds: float | None
+    links_total: int
+    links_active: int
+    links_dead: int
+    links_blocked: int
+    open_reports: int
+
+
+class PublicInfoResponse(BaseModel):
+    removal_contact_email: str
+    bot_contact_url: str
 
 
 def _extract_bearer_token(
@@ -222,12 +248,26 @@ def create_app(
     settings: Settings | None = None,
     code_generator: Callable[[], str] = generate_code,
     rate_limiter: InMemoryRateLimiter | None = None,
+    report_rate_limiter: InMemoryRateLimiter | None = None,
+    admin_rate_limiter: InMemoryRateLimiter | None = None,
+    alert_notifier: AlertNotifier | None = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
+    cfg.validate_production_config()
+
     limiter = rate_limiter or InMemoryRateLimiter(
         max_requests=cfg.rate_limit_create_requests,
         window_seconds=cfg.rate_limit_create_window_seconds,
     )
+    rep_limiter = report_rate_limiter or InMemoryRateLimiter(
+        max_requests=cfg.rate_limit_report_requests,
+        window_seconds=cfg.rate_limit_report_window_seconds,
+    )
+    adm_limiter = admin_rate_limiter or InMemoryRateLimiter(
+        max_requests=cfg.rate_limit_admin_requests,
+        window_seconds=cfg.rate_limit_admin_window_seconds,
+    )
+    alerts = alert_notifier or AlertNotifier(cfg.alert_webhook_url, service="api")
 
     app = FastAPI(title="Receipts API", version="0.1.0")
 
@@ -239,11 +279,58 @@ def create_app(
         allow_headers=["*"],
     )
 
-    def require_admin(authorization: Annotated[str | None, Header()] = None) -> None:
+    @app.middleware("http")
+    async def structured_request_logging(request: Request, call_next):
+        start = time.monotonic()
+        client_ip = get_client_ip(request, cfg.trusted_proxy_list)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            duration_ms = round((time.monotonic() - start) * 1000.0, 2)
+            logger.exception(
+                "Unhandled request error",
+                extra={
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status_code": 500,
+                    "duration_ms": duration_ms,
+                    "client_ip": client_ip,
+                },
+            )
+            alerts.notify(
+                "api_unhandled_500",
+                f"{request.method} {request.url.path} raised {type(exc).__name__}",
+            )
+            raise
+        duration_ms = round((time.monotonic() - start) * 1000.0, 2)
+        logger.info(
+            "Request completed",
+            extra={
+                "method": request.method,
+                "path": request.url.path,
+                "status_code": response.status_code,
+                "duration_ms": duration_ms,
+                "client_ip": client_ip,
+            },
+        )
+        return response
+
+    def require_admin(
+        request: Request,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> None:
         if not cfg.admin_token:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Admin access is not configured.",
+            )
+        client_ip = get_client_ip(request, cfg.trusted_proxy_list)
+        allowed, retry_after = adm_limiter.check(f"admin:{client_ip}")
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many admin requests. Try again later.",
+                headers={"Retry-After": str(retry_after)},
             )
         token = _extract_bearer_token(authorization)
         if not token or not hmac.compare_digest(token, cfg.admin_token):
@@ -257,6 +344,7 @@ def create_app(
         try:
             check_db_connection(db)
         except SQLAlchemyError:
+            alerts.notify("api_db_health_error", "Database health check failed.")
             return JSONResponse(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 content={"status": "degraded", "service": "api", "database": "error"},
@@ -264,6 +352,13 @@ def create_app(
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content={"status": "ok", "service": "api", "database": "ok"},
+        )
+
+    @app.get("/api/info", response_model=PublicInfoResponse, tags=["system"])
+    def public_info() -> PublicInfoResponse:
+        return PublicInfoResponse(
+            removal_contact_email=cfg.removal_contact_email,
+            bot_contact_url=cfg.bot_contact_url,
         )
 
     @app.post(
@@ -463,7 +558,7 @@ def create_app(
         db: Annotated[Session, Depends(get_db)],
     ) -> CreateReportResponse:
         client_ip = get_client_ip(request, cfg.trusted_proxy_list)
-        allowed, retry_after = limiter.check(f"report:{client_ip}")
+        allowed, retry_after = rep_limiter.check(f"report:{client_ip}")
         if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -550,6 +645,68 @@ def create_app(
         return DeleteLinkResponse(code=link.code, status=link.status)
 
     # --- Protected Admin API (no default password) ---
+
+    @app.get(
+        "/api/admin/metrics",
+        response_model=AdminMetricsResponse,
+        dependencies=[Depends(require_admin)],
+        tags=["admin"],
+    )
+    def admin_metrics(db: Annotated[Session, Depends(get_db)]) -> AdminMetricsResponse:
+        now = datetime.now(UTC)
+        stale_cutoff = now - timedelta(minutes=5)
+
+        def _count_jobs(job_status: str) -> int:
+            return int(
+                db.execute(
+                    select(func.count()).select_from(Job).where(Job.status == job_status)
+                ).scalar_one()
+            )
+
+        stale_running = int(
+            db.execute(
+                select(func.count())
+                .select_from(Job)
+                .where(
+                    Job.status == "running",
+                    Job.locked_at.is_not(None),
+                    Job.locked_at < stale_cutoff,
+                )
+            ).scalar_one()
+        )
+        oldest_pending = db.execute(
+            select(func.min(Job.run_at)).where(Job.status == "pending", Job.run_at <= now)
+        ).scalar_one()
+        oldest_age: float | None = None
+        if oldest_pending is not None:
+            if oldest_pending.tzinfo is None:
+                oldest_pending = oldest_pending.replace(tzinfo=UTC)
+            oldest_age = round(max(0.0, (now - oldest_pending).total_seconds()), 1)
+
+        def _count_links(link_status: str | None = None) -> int:
+            stmt = select(func.count()).select_from(Link)
+            if link_status is not None:
+                stmt = stmt.where(Link.status == link_status)
+            return int(db.execute(stmt).scalar_one())
+
+        open_reports = int(
+            db.execute(
+                select(func.count()).select_from(Report).where(Report.resolved.is_(False))
+            ).scalar_one()
+        )
+        return AdminMetricsResponse(
+            jobs_pending=_count_jobs("pending"),
+            jobs_running=_count_jobs("running"),
+            jobs_failed=_count_jobs("failed"),
+            jobs_completed=_count_jobs("completed"),
+            stale_running_jobs=stale_running,
+            oldest_pending_age_seconds=oldest_age,
+            links_total=_count_links(),
+            links_active=_count_links("active"),
+            links_dead=_count_links("dead"),
+            links_blocked=_count_links("blocked"),
+            open_reports=open_reports,
+        )
 
     @app.get(
         "/api/admin/reports",
