@@ -360,6 +360,12 @@ jobs:
             "SELECT numbackends FROM pg_stat_database WHERE datname = current_database();")
           delta_ops=$((after_ops - before_ops))
           echo "After 30s idle window: user_table_ops=${after_ops} (delta=${delta_ops}), backends=${after_conns}"
+          if [ "${delta_ops}" -ne 0 ]; then
+            docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
+              "SELECT relname, seq_scan, idx_scan, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_user_tables WHERE (seq_scan + idx_scan + n_tup_ins + n_tup_upd + n_tup_del) > 0 ORDER BY relname;"
+            docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
+              "SELECT pid, usename, application_name, state, query FROM pg_stat_activity WHERE datname = current_database();"
+          fi
           test "${delta_ops}" -eq 0
           test "${after_conns}" -le "${before_conns}"
       - name: Verify published Docker ports are ONLY 80 and 443 (external port scan)

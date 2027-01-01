@@ -13,7 +13,7 @@ from sqlalchemy.engine import Engine
 from worker.fetcher import FetchBlockedError, FetchError, FetchResult, FetchSensitiveURLError
 from worker.queue import ClaimedJob, claim_next_job, process_job
 from worker.risk import RiskAssessment, assess_risk
-from worker.schedule import compute_confirmation_run_at
+from worker.schedule import align_to_batch_window, compute_confirmation_run_at
 
 
 def _offline_rdap(_url: str) -> FetchResult:
@@ -1213,8 +1213,8 @@ def test_edited_destination_is_rechecked_and_never_compared_with_the_old_page(
     _edit_destination(pg_engine, link_id, "https://example.org/other", edited_at)
     assert _run("The Basic plan costs $99 per month.", edited_at) == "completed"
 
-    # The check schedule starts again: one hour after the edit, not a weekly check.
-    first_recheck = edited_at + timedelta(hours=1)
+    # The check schedule starts again: one hour after the edit (aligned to 15m batch), not weekly.
+    first_recheck = align_to_batch_window(edited_at + timedelta(hours=1))
     with pg_engine.connect() as conn:
         next_check = conn.execute(
             text("SELECT next_check_at FROM links WHERE id = :id"), {"id": link_id}
