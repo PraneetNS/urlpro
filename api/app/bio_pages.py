@@ -15,6 +15,7 @@ from app.config import Settings
 from app.db import get_db
 from app.links import check_slug, link_url, load_link_or_404
 from app.models import BioPage, Link, User
+from app.receipt_theme import SHARED_RECEIPT_CSS
 
 MAX_PAGES_PER_USER = 10
 MAX_ITEMS = 50
@@ -195,8 +196,8 @@ def render_page(cfg: Settings, title: str, bio: str, links: list[tuple[str, str]
     safe_title = html.escape(title, quote=True)
     safe_bio = html.escape(bio, quote=True).replace("\n", "<br />")
     entries = "\n".join(
-        f'<li><a href="{html.escape(url, quote=True)}" rel="noopener nofollow">'
-        f"{html.escape(label, quote=True)}</a></li>"
+        f'<li><a href="{html.escape(url, quote=True)}" class="btn-secondary" '
+        f'rel="noopener nofollow">{html.escape(label, quote=True)}</a></li>'
         for label, url in links
     )
     report = html.escape(f"{cfg.web_base_url.rstrip('/')}/removal", quote=True)
@@ -208,26 +209,21 @@ def render_page(cfg: Settings, title: str, bio: str, links: list[tuple[str, str]
   <meta name="robots" content="noindex, nofollow" />
   <title>{safe_title}</title>
   <style>
-    * {{ box-sizing: border-box; }}
-    body {{ margin: 0; background: #f8fafc; color: #0f172a; line-height: 1.5;
-      font-family: system-ui, -apple-system, sans-serif; text-align: center; }}
-    main {{ max-width: 480px; margin: 0 auto; padding: 40px 16px; }}
-    h1 {{ font-size: 1.5rem; margin: 0 0 8px; }}
-    h1, p, a {{ overflow-wrap: anywhere; }}
-    p {{ margin: 0 0 24px; color: #475569; }}
-    ul {{ list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }}
-    li a {{ display: block; padding: 14px 16px; border: 1px solid #cbd5e1; border-radius: 10px;
-      background: #fff; color: #0f172a; font-weight: 600; text-decoration: none; }}
-    li a:hover, li a:focus {{ border-color: #0f172a; }}
-    footer {{ margin-top: 32px; font-size: 0.8rem; }}
-    footer a {{ color: #475569; }}
+    {SHARED_RECEIPT_CSS}
+    .bio-list {{ list-style: none; margin: 0; padding: 0; display: grid; gap: 0.65rem; }}
+    .bio-list li {{ margin: 0; }}
   </style>
 </head>
 <body>
   <main>
-    <h1>{safe_title}</h1>
-    <p>{safe_bio}</p>
-    <ul>{entries}</ul>
+    <header class="topbar">
+      <span class="brand">ShortTrace</span>
+    </header>
+    <div class="card">
+      <h1>{safe_title}</h1>
+      <p class="dest">{safe_bio}</p>
+      <ul class="bio-list">{entries}</ul>
+    </div>
     <footer><a href="{report}">Report this page</a></footer>
   </main>
 </body>

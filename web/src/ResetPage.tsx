@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useState } from "react";
 import { api, errorMessage } from "./api";
+import { ReceiptHeader } from "./ui";
 
 /** Opened from the reset email. The token is in the part after "#". */
 export function ResetPage() {
@@ -30,11 +31,7 @@ export function ResetPage() {
 
   return (
     <main className="rcpt-container">
-      <header className="rcpt-header">
-        <a href="/" className="rcpt-brand">
-          ShortTrace
-        </a>
-      </header>
+      <ReceiptHeader brand="ShortTrace" />
       {done ? (
         <section className="rcpt-card" role="status">
           <h1 className="rcpt-title">Password changed</h1>

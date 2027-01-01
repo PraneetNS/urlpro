@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ReceiptHeader } from "./ui";
 import { api, errorMessage, linkApi, linkPage, recallOwnerToken } from "./api";
 
 interface ValueItem {
@@ -71,14 +72,14 @@ export function StatsPage({ code }: { code: string }) {
 
   return (
     <main className="rcpt-container">
-      <header className="rcpt-header">
-        <a href="/" className="rcpt-brand">
-          ShortTrace
-        </a>
-        <a href={linkPage("manage", code)} className="rcpt-btn">
-          Manage link
-        </a>
-      </header>
+      <ReceiptHeader
+        brand="ShortTrace"
+        right={
+          <a href={linkPage("manage", code)} className="rcpt-btn">
+            Manage link
+          </a>
+        }
+      />
       <h1 className="rcpt-title">Clicks on /{code}</h1>
       {error && (
         <p role="alert" className="rcpt-error">

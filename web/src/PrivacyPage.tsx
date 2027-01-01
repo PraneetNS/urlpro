@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
+import { API_BASE_URL } from "./api";
+import { ReceiptHeader } from "./ui";
 
 interface PublicInfo {
   removal_contact_email: string;
   bot_contact_url: string;
 }
 
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "http://localhost:8000";
 const FALLBACK_REMOVAL_EMAIL =
   (import.meta.env.VITE_REMOVAL_EMAIL as string | undefined) ?? "";
 
@@ -17,7 +18,7 @@ export function PrivacyPage() {
 
   useEffect(() => {
     let cancelled = false;
-    fetch(`${API_BASE_URL.replace(/\/$/, "")}/api/info`)
+    fetch(`${API_BASE_URL}/api/info`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data: PublicInfo | null) => {
         if (!cancelled && data) {
@@ -39,23 +40,21 @@ export function PrivacyPage() {
 
   return (
     <main className="rcpt-container">
-      <header className="rcpt-header">
-        <a href="/" className="rcpt-brand">
-          ShortTrace
-        </a>
-        <a href="/" className="rcpt-btn">
-          Create link
-        </a>
-      </header>
+      <ReceiptHeader
+        brand="ShortTrace"
+        right={
+          <a href="/" className="rcpt-btn">
+            Create link
+          </a>
+        }
+      />
 
-      <article className="rcpt-card" style={{ display: "grid", gap: "0.75rem" }}>
-        <h1 className="rcpt-title" style={{ margin: 0 }}>
-          Privacy &amp; Removal Contact
-        </h1>
+      <article className="rcpt-card rcpt-form">
+        <h1 className="rcpt-title">Privacy &amp; Removal Contact</h1>
 
         <section>
-          <h2 style={{ fontSize: "1rem", marginBottom: "0.35rem" }}>What ShortTrace records</h2>
-          <p style={{ margin: 0, color: "#334155" }}>
+          <h2 className="rcpt-section-h2">What ShortTrace records</h2>
+          <p className="rcpt-prose">
             When a short link is created, ShortTrace fetches the public destination page and stores
             what our server saw at that time. Full snapshot text stays private; public receipt
             pages only display short changed excerpts (up to 200 characters) and carry{" "}
@@ -64,45 +63,35 @@ export function PrivacyPage() {
         </section>
 
         <section>
-          <h2 style={{ fontSize: "1rem", marginBottom: "0.35rem" }}>
-            Sensitive URLs &amp; accounts
-          </h2>
-          <p style={{ margin: 0, color: "#334155" }}>
-            You can create links without an account. If you make one, we store your email address
-            and a hash of your password, and set one sign-in cookie that lasts up to 30 days. You
-            can delete your account on the account page. If you reset or change your password,
-            our email provider delivers a message to your address. Copies in our database backups
-            disappear when those backups expire.
-            ShortTrace does not snapshot URLs that contain tokens, keys, or secrets in query
-            parameters or fragments. Owner tokens, link passwords and one-time codes are stored
-            only as hashes. To stop password guessing we count attempts under a hash of the
-            visitor&apos;s IP address, and delete old counts after about a day. Links that run a
-            split test set one cookie for that link, so you keep seeing the same version.
+          <h2 className="rcpt-section-h2">Sensitive URLs &amp; accounts</h2>
+          <p className="rcpt-prose">
+            Creating a link needs no account. An account is optional and stores only an email
+            address and a password hash, and you can delete it at any time from{" "}
+            <a href="/account">/account</a>. ShortTrace does not snapshot URLs that contain tokens,
+            keys, or secrets in query parameters or fragments. Owner tokens are shown once at link
+            creation and only their cryptographic hash is stored.
           </p>
         </section>
 
         <section>
-          <h2 style={{ fontSize: "1rem", marginBottom: "0.35rem" }}>Click counts</h2>
-          <p style={{ margin: 0, color: "#334155" }}>
-            For each click we may store the time, country, device type, the name of the site you
-            came from and whether it looked like a person or a bot. We do not store your IP address
-            with it. Single clicks are deleted after 90 days and only daily totals are kept.
+          <h2 className="rcpt-section-h2">Click counts</h2>
+          <p className="rcpt-prose">
+            ShortTrace keeps daily click totals, the referring site name, broad device type, and
+            when enabled a country code. Visitor IP addresses are never stored with clicks.
           </p>
         </section>
 
         <section>
-          <h2 style={{ fontSize: "1rem", marginBottom: "0.35rem" }}>
-            Site owners &amp; robots.txt
-          </h2>
-          <p style={{ margin: 0, color: "#334155" }}>
+          <h2 className="rcpt-section-h2">Site owners &amp; robots.txt</h2>
+          <p className="rcpt-prose">
             Scheduled re-checks honour <code>robots.txt</code>. Pages can differ by place, device,
             or visitor, so ShortTrace describes what our server saw and never claims legal proof.
           </p>
         </section>
 
         <section id="removal">
-          <h2 style={{ fontSize: "1rem", marginBottom: "0.35rem" }}>Removal contact</h2>
-          <p style={{ margin: 0, color: "#334155" }}>
+          <h2 className="rcpt-section-h2">Removal contact</h2>
+          <p className="rcpt-prose">
             If you are a site owner or need a short link or receipt removed, use the{" "}
             <strong>Report</strong> button on the link&apos;s preview page (<code>/&#123;code&#125;+</code>)
             or contact our removal team directly
@@ -110,7 +99,7 @@ export function PrivacyPage() {
               <>
                 {" "}
                 at{" "}
-                <a href={`mailto:${contactEmail}`} style={{ fontWeight: 600 }}>
+                <a href={`mailto:${contactEmail}`} className="rcpt-mono">
                   {contactEmail}
                 </a>
                 .

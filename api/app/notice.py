@@ -8,6 +8,8 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from app.receipt_theme import SHARED_RECEIPT_CSS
+
 MAX_EXCERPT_CHARS = 200
 
 KIND_LABELS: dict[str, str] = {
@@ -211,7 +213,7 @@ def render_change_notice_html(
         )
         cards_html.append(
             f"<article class='card'>"
-            f"<span class='badge'>{label}</span>"
+            f"<span class='stamp'>{label}</span>"
             f"{before_block}{after_block}"
             f"</article>"
         )
@@ -224,62 +226,16 @@ def render_change_notice_html(
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="robots" content="noindex, nofollow" />
   <title>ShortTrace notice — {safe_code}</title>
-  <style>
-    * {{ box-sizing: border-box; }}
-    body {{
-      margin: 0;
-      font-family: system-ui, -apple-system, sans-serif;
-      background: #f8fafc;
-      color: #0f172a;
-      line-height: 1.5;
-    }}
-    main {{ max-width: 600px; margin: 0 auto; padding: 16px; }}
-    .banner {{
-      background: #fffbeb;
-      border: 1px solid #f59e0b;
-      border-radius: 10px;
-      padding: 14px;
-      margin-bottom: 16px;
-    }}
-    h1 {{ font-size: 1.2rem; margin: 0 0 6px; }}
-    .dest {{ font-size: 0.85rem; color: #475569; word-break: break-all; margin: 0; }}
-    .card {{
-      background: #ffffff;
-      border: 1px solid #e2e8f0;
-      border-radius: 10px;
-      padding: 12px;
-      margin-bottom: 12px;
-    }}
-    .badge {{
-      display: inline-block;
-      font-size: 0.75rem;
-      font-weight: 600;
-      padding: 2px 8px;
-      border-radius: 999px;
-      background: #fef3c7;
-      color: #92400e;
-      margin-bottom: 8px;
-    }}
-    .meta {{ font-size: 0.75rem; color: #64748b; margin-bottom: 4px; }}
-    .excerpt p {{ margin: 0 0 8px; font-size: 0.92rem; word-break: break-word; }}
-    mark.del {{ background: #fee2e2; color: #991b1b; padding: 0 2px; border-radius: 3px; }}
-    mark.ins {{ background: #dcfce7; color: #166534; padding: 0 2px; border-radius: 3px; }}
-    .actions {{ display: grid; gap: 10px; margin-top: 16px; }}
-    .btn-primary {{
-      display: block; text-align: center; padding: 12px 16px; border-radius: 8px;
-      background: #0f172a; color: #ffffff; font-weight: 600; text-decoration: none;
-    }}
-    .btn-secondary {{
-      display: block; text-align: center; padding: 10px 16px; border-radius: 8px;
-      background: #ffffff; color: #0f172a; border: 1px solid #cbd5e1;
-      font-weight: 600; text-decoration: none;
-    }}
-    footer {{ margin-top: 16px; font-size: 0.8rem; color: #64748b; }}
-  </style>
+  <style>{SHARED_RECEIPT_CSS}</style>
 </head>
 <body>
   <main>
-    <div class="banner">
+    <header class="topbar">
+      <a class="brand" href="{safe_preview}">ShortTrace</a>
+      <span class="stamp">RECEIPT</span>
+    </header>
+    <div class="card">
+      <span class="stamp">CHANGE NOTICE</span>
       <h1>This page changed since this link was shared</h1>
       <p class="dest"><strong>{safe_title}</strong><br />{safe_target}</p>
     </div>
@@ -320,64 +276,27 @@ def render_risk_warning_html(
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="robots" content="noindex, nofollow" />
   <title>ShortTrace risk warning — {safe_code}</title>
-  <style>
-    * {{ box-sizing: border-box; }}
-    body {{
-      margin: 0;
-      font-family: system-ui, -apple-system, sans-serif;
-      background: #fef2f2;
-      color: #0f172a;
-      line-height: 1.5;
-    }}
-    main {{ max-width: 600px; margin: 0 auto; padding: 16px; }}
-    .alert {{
-      background: #ffffff;
-      border: 2px solid #dc2626;
-      border-radius: 10px;
-      padding: 16px;
-      margin-bottom: 16px;
-    }}
-    .pill {{
-      display: inline-block;
-      background: #fee2e2;
-      color: #991b1b;
-      font-weight: 700;
-      font-size: 0.75rem;
-      padding: 3px 10px;
-      border-radius: 999px;
-      margin-bottom: 8px;
-    }}
-    h1 {{ font-size: 1.25rem; margin: 0 0 8px; color: #991b1b; }}
-    .dest {{ font-size: 0.85rem; color: #475569; word-break: break-all; margin: 0 0 12px; }}
-    ul {{ margin: 8px 0 0; padding-left: 20px; }}
-    li {{ margin-bottom: 6px; font-size: 0.92rem; }}
-    .actions {{ display: grid; gap: 10px; margin-top: 16px; }}
-    .btn-primary {{
-      display: block; text-align: center; padding: 12px 16px; border-radius: 8px;
-      background: #0f172a; color: #ffffff; font-weight: 600; text-decoration: none;
-    }}
-    .btn-danger {{
-      display: block; text-align: center; padding: 10px 16px; border-radius: 8px;
-      background: #ffffff; color: #991b1b; border: 1px solid #fca5a5;
-      font-weight: 600; text-decoration: none;
-    }}
-    footer {{ margin-top: 16px; font-size: 0.8rem; color: #64748b; }}
-  </style>
+  <style>{SHARED_RECEIPT_CSS}</style>
 </head>
 <body>
   <main>
-    <div class="alert">
-      <span class="pill">RISK LEVEL: {safe_level}</span>
+    <header class="topbar">
+      <a class="brand" href="{safe_preview}">ShortTrace</a>
+      <span class="stamp stamp-solid">WARNING</span>
+    </header>
+    <div class="card">
+      <span class="stamp stamp-solid">RISK LEVEL: {safe_level}</span>
       <h1>Warning: suspicious destination detected</h1>
       <p class="dest">Destination: <strong>{safe_target}</strong></p>
-      <p>Automated checks on {ts} flagged the following reasons:</p>
+      <p class="meta">Automated checks on {ts} flagged the following reasons:</p>
       <ul>
         {reason_items}
       </ul>
     </div>
     <div class="actions">
       <a class="btn-primary" href="{safe_preview}">View full receipt &amp; report</a>
-      <a class="btn-danger" href="{safe_target}" rel="noopener noreferrer">Continue anyway</a>
+      <a class="btn-secondary btn-danger" href="{safe_target}"
+         rel="noopener noreferrer">Continue anyway</a>
     </div>
     <footer>
       ShortTrace automated risk signals reflect what our server saw at check time.

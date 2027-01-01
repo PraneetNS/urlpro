@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useState } from "react";
+import { ReceiptHeader, Stamp } from "./ui";
 
 interface AdminReport {
   id: number;
@@ -119,33 +120,25 @@ export function AdminPage() {
 
   return (
     <main className="rcpt-container">
-      <header className="rcpt-header">
-        <a href="/" className="rcpt-brand">
-          ShortTrace Admin
-        </a>
-        <span className="rcpt-pill rcpt-pill-pending">Protected</span>
-      </header>
+      <ReceiptHeader
+        brand="ShortTrace Admin"
+        right={<Stamp tone="dashed">Protected</Stamp>}
+      />
 
       {!authenticatedToken ? (
-        <form onSubmit={handleLogin} className="rcpt-card" style={{ display: "grid", gap: "0.75rem" }}>
-          <label htmlFor="admin-token" style={{ fontWeight: 600 }}>
+        <form onSubmit={handleLogin} className="rcpt-card rcpt-form">
+          <label htmlFor="admin-token">
             Admin token
+            <input
+              id="admin-token"
+              type="password"
+              required
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+              placeholder="Enter configured ADMIN_TOKEN"
+              className="rcpt-input"
+            />
           </label>
-          <input
-            id="admin-token"
-            type="password"
-            required
-            value={token}
-            onChange={(e) => setToken(e.target.value)}
-            placeholder="Enter configured ADMIN_TOKEN"
-            style={{
-              padding: "0.65rem 0.75rem",
-              fontSize: "1rem",
-              borderRadius: "6px",
-              border: "1px solid #cbd5e1",
-              width: "100%",
-            }}
-          />
           <button type="submit" disabled={loading} className="rcpt-btn rcpt-btn-primary">
             {loading ? "Signing in…" : "Review reports"}
           </button>
@@ -154,10 +147,10 @@ export function AdminPage() {
         <section aria-label="Open reports">
           {metrics && (
             <section aria-label="Job queue monitoring" className="rcpt-card">
-              <div className="rcpt-meta" style={{ fontWeight: 600, marginBottom: "0.35rem" }}>
+              <div className="rcpt-meta rcpt-tight" style={{ fontWeight: 700 }}>
                 Job queue &amp; system status
               </div>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))", gap: "0.5rem", fontSize: "0.85rem" }}>
+              <div className="rcpt-metrics-grid">
                 <div>Pending: <strong>{metrics.jobs_pending}</strong></div>
                 <div>Running: <strong>{metrics.jobs_running}</strong></div>
                 <div>Failed: <strong>{metrics.jobs_failed}</strong></div>
@@ -264,7 +257,7 @@ export function AdminPage() {
       )}
 
       {error && (
-        <div role="alert" className="rcpt-excerpt-box rcpt-excerpt-before" style={{ color: "#991b1b" }}>
+        <div role="alert" className="rcpt-error">
           {error}
         </div>
       )}

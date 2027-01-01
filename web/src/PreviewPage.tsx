@@ -3,6 +3,7 @@ import { API_BASE_URL, linkApi } from "./api";
 import { downloadChangeCard } from "./changeCard";
 import { computeWordDiff } from "./diffHighlight";
 import { describeEdit, formatTimestampWithZone } from "./format";
+import { ReceiptHeader } from "./ui";
 
 export interface ChangeItem {
   id: number;
@@ -200,16 +201,16 @@ export function PreviewPage({ code }: PreviewPageProps) {
 
   return (
     <main className="rcpt-container">
-      <header className="rcpt-header">
-        <a href="/" className="rcpt-brand">
-          ShortTrace
-        </a>
-        {data && (
-          <span className={STATE_BADGES[data.state].className}>
-            {STATE_BADGES[data.state].label}
-          </span>
-        )}
-      </header>
+      <ReceiptHeader
+        brand="ShortTrace"
+        right={
+          data && (
+            <span className={STATE_BADGES[data.state].className}>
+              {STATE_BADGES[data.state].label}
+            </span>
+          )
+        }
+      />
 
       {loading && <section className="rcpt-card">Loading receipt…</section>}
 

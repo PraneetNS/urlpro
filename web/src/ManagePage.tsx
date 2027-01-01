@@ -1,4 +1,5 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
+import { ReceiptHeader } from "./ui";
 import { api, API_BASE_URL, ApiError, errorMessage, linkApi, linkPage, recallOwnerToken, rememberOwnerToken } from "./api";
 import { describeEdit, formatTimestampWithZone, toLocalInput } from "./format";
 import { type Routing, RoutingForm } from "./RoutingForm";
@@ -118,14 +119,14 @@ export function ManagePage({ code }: { code: string }) {
 
   return (
     <main className="rcpt-container">
-      <header className="rcpt-header">
-        <a href="/" className="rcpt-brand">
-          ShortTrace
-        </a>
-        <a href="/account" className="rcpt-btn">
-          Account
-        </a>
-      </header>
+      <ReceiptHeader
+        brand="ShortTrace"
+        right={
+          <a href="/account" className="rcpt-btn">
+            Account
+          </a>
+        }
+      />
 
       {!link && !needsToken && !error && <section className="rcpt-card">Loading…</section>}
       {needsToken && (

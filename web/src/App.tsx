@@ -9,6 +9,7 @@ import { PreviewPage } from "./PreviewPage";
 import { PrivacyPage } from "./PrivacyPage";
 import { ResetPage } from "./ResetPage";
 import { StatsPage } from "./StatsPage";
+import { ReceiptHeader } from "./ui";
 
 interface CreatedLink {
   code: string;
@@ -130,39 +131,34 @@ function CreateLinkPage() {
 
   return (
     <main className="rcpt-container">
-      <header style={{ marginBottom: "1.5rem" }}>
-        <div className="rcpt-header rcpt-tight">
-          <h1 style={{ margin: 0 }}>ShortTrace</h1>
+      <ReceiptHeader
+        brand="ShortTrace"
+        asHeading
+        right={
           <a href="/account" className="rcpt-btn">
             Account
           </a>
-        </div>
-        <p style={{ marginTop: 0, color: "#475569" }}>
-          A free short link that remembers what a page said when it was shared, and shows what changed since.
-        </p>
-      </header>
+        }
+      />
+      <p className="rcpt-lead">
+        A free short link that remembers what a page said when it was shared, and shows what changed since.
+      </p>
 
-      <form onSubmit={handleSubmit} className="rcpt-card" style={{ display: "grid", gap: "0.75rem" }}>
-        <label htmlFor="target-url" style={{ fontWeight: 600 }}>
+      <form onSubmit={handleSubmit} className="rcpt-card rcpt-form">
+        <label htmlFor="target-url">
           Destination URL
+          <input
+            id="target-url"
+            name="url"
+            type="url"
+            required
+            placeholder="https://example.com/article"
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            disabled={submitting}
+            className="rcpt-input"
+          />
         </label>
-        <input
-          id="target-url"
-          name="url"
-          type="url"
-          required
-          placeholder="https://example.com/article"
-          value={url}
-          onChange={(e) => setUrl(e.target.value)}
-          disabled={submitting}
-          style={{
-            padding: "0.65rem 0.75rem",
-            fontSize: "1rem",
-            borderRadius: "6px",
-            border: "1px solid #cbd5e1",
-            width: "100%",
-          }}
-        />
         {domains && (
           <details className="rcpt-form">
             <summary>Choose the link name</summary>
@@ -202,21 +198,21 @@ function CreateLinkPage() {
       </form>
 
       {error && (
-        <div
-          role="alert"
-          className="rcpt-excerpt-box rcpt-excerpt-before"
-          style={{ color: "#991b1b" }}
-        >
+        <div role="alert" className="rcpt-error">
           {error}
         </div>
       )}
 
       {result && (
-        <section aria-label="Created short link" className="rcpt-card" style={{ display: "grid", gap: "0.75rem" }}>
+        <section
+          key={result.code}
+          aria-label="Created short link"
+          className="rcpt-card rcpt-form rcpt-print-in"
+        >
           <div>
             <div className="rcpt-meta">Short link</div>
-            <div className="rcpt-actions" style={{ marginTop: "0.25rem", alignItems: "center" }}>
-              <a href={result.short_url} rel="noreferrer" style={{ wordBreak: "break-all", fontWeight: 600 }}>
+            <div className="rcpt-actions">
+              <a href={result.short_url} rel="noreferrer" className="rcpt-mono" style={{ wordBreak: "break-all", fontWeight: 700 }}>
                 {result.short_url}
               </a>
               <button type="button" className="rcpt-btn" onClick={() => copyText(result.short_url, "url")}>
@@ -231,17 +227,17 @@ function CreateLinkPage() {
             </div>
           </div>
 
+          <hr className="rcpt-divider" />
+
           <div>
             <div className="rcpt-meta">One-time owner token</div>
-            <div className="rcpt-actions" style={{ marginTop: "0.25rem", alignItems: "center" }}>
-              <code style={{ wordBreak: "break-all", background: "#f1f5f9", padding: "0.2rem 0.4rem" }}>
-                {result.owner_token}
-              </code>
+            <div className="rcpt-actions">
+              <code>{result.owner_token}</code>
               <button type="button" className="rcpt-btn" onClick={() => copyText(result.owner_token, "token")}>
                 {copiedField === "token" ? "Copied" : "Copy token"}
               </button>
             </div>
-            <p className="rcpt-meta" style={{ color: "#92400e", marginTop: "0.35rem" }}>
+            <p className="rcpt-meta">
               Save this owner token now. It is shown only once.{" "}
               {result.claimed
                 ? "This link is in your account, so the token is only a backup."
@@ -250,17 +246,7 @@ function CreateLinkPage() {
           </div>
 
           {result.warnings && result.warnings.length > 0 && (
-            <div
-              role="status"
-              style={{
-                padding: "0.65rem 0.85rem",
-                borderRadius: "6px",
-                backgroundColor: "#fffbeb",
-                border: "1px solid #fde68a",
-                color: "#92400e",
-                fontSize: "0.9rem",
-              }}
-            >
+            <div role="status" className="rcpt-notice-box">
               {result.warnings.map((warning) => (
                 <div key={warning}>{warning}</div>
               ))}

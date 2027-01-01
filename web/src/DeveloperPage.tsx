@@ -1,6 +1,7 @@
 import { FormEvent, ReactNode, useCallback, useEffect, useState } from "react";
 import { api, ApiError, errorMessage } from "./api";
 import { formatTimestampWithZone } from "./format";
+import { ReceiptHeader } from "./ui";
 
 interface Domain {
   hostname: string;
@@ -91,14 +92,14 @@ export function DeveloperPage() {
 
   return (
     <main className="rcpt-container">
-      <header className="rcpt-header">
-        <a href="/" className="rcpt-brand">
-          ShortTrace
-        </a>
-        <a href="/account" className="rcpt-btn">
-          Account
-        </a>
-      </header>
+      <ReceiptHeader
+        brand="ShortTrace"
+        right={
+          <a href="/account" className="rcpt-btn">
+            Account
+          </a>
+        }
+      />
       <h1 className="rcpt-title">Developer settings</h1>
       {needsSignIn && (
         <p className="rcpt-card">

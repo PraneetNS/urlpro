@@ -1,4 +1,5 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
+import { ReceiptHeader } from "./ui";
 import { api, ApiError, errorMessage, linkPage } from "./api";
 import { parseCode } from "./format";
 
@@ -50,16 +51,16 @@ export function AccountPage() {
 
   return (
     <main className="rcpt-container">
-      <header className="rcpt-header">
-        <a href="/" className="rcpt-brand">
-          ShortTrace
-        </a>
-        {email && (
-          <button type="button" className="rcpt-btn" onClick={signOut}>
-            Sign out
-          </button>
-        )}
-      </header>
+      <ReceiptHeader
+        brand="ShortTrace"
+        right={
+          email && (
+            <button type="button" className="rcpt-btn" onClick={signOut}>
+              Sign out
+            </button>
+          )
+        }
+      />
 
       {loading && <section className="rcpt-card">Loading…</section>}
       {error && (

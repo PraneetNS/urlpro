@@ -6,28 +6,13 @@ import html
 
 from fastapi.responses import HTMLResponse
 
+from app.receipt_theme import SHARED_RECEIPT_CSS
+
 PRIVATE_PAGE_HEADERS = {
     "X-Robots-Tag": "noindex, nofollow",
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
 }
-
-_STYLE = """
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, -apple-system, sans-serif;
-      background: #f8fafc; color: #0f172a; line-height: 1.5; }
-    main { max-width: 600px; margin: 0 auto; padding: 16px; }
-    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 16px; }
-    h1 { font-size: 1.2rem; margin: 0 0 8px; }
-    p { margin: 0 0 12px; overflow-wrap: anywhere; }
-    label { display: block; font-weight: 600; margin-bottom: 6px; }
-    input { width: 100%; padding: 10px 12px; font-size: 1rem; border: 1px solid #94a3b8;
-      border-radius: 8px; margin-bottom: 12px; }
-    button { width: 100%; padding: 12px 16px; border: 0; border-radius: 8px;
-      background: #0f172a; color: #fff; font-size: 1rem; font-weight: 600; cursor: pointer; }
-    .error { color: #991b1b; }
-    a { color: #0f172a; }
-"""
 
 
 def _page(title: str, body: str) -> str:
@@ -38,13 +23,18 @@ def _page(title: str, body: str) -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="robots" content="noindex, nofollow" />
   <title>{html.escape(title)} — ShortTrace</title>
-  <style>{_STYLE}</style>
+  <style>{SHARED_RECEIPT_CSS}</style>
 </head>
 <body>
-  <main><div class="card">
-    <h1>{html.escape(title)}</h1>
-    {body}
-  </div></main>
+  <main>
+    <header class="topbar">
+      <span class="brand">ShortTrace</span>
+    </header>
+    <div class="card">
+      <h1>{html.escape(title)}</h1>
+      {body}
+    </div>
+  </main>
 </body>
 </html>"""
 
@@ -88,7 +78,7 @@ def gate_page(
       <label for="secret">{label}</label>
       <input id="secret" name="secret" {field} autocomplete="{autocomplete}"
         maxlength="256" required autofocus />
-      <button type="submit">Continue</button>
+      <button type="submit" class="btn-primary">Continue</button>
     </form>"""
     return HTMLResponse(
         _page(title, body),

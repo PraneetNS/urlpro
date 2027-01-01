@@ -1,3 +1,47 @@
+/*
+ * ShortTrace Thermal-Printer Receipt Theme
+ * Strict two-colour system: ink (#14213D) and paper (#F5F0E6) + tints only.
+ * Dark mode swaps ink and paper. Follows system preference with saved toggle.
+ */
+
+:root {
+  --ink: #14213d;
+  --paper: #f5f0e6;
+  --backdrop: color-mix(in srgb, var(--paper) 90%, var(--ink));
+  --ink-80: color-mix(in srgb, var(--ink) 80%, var(--paper));
+  --ink-60: color-mix(in srgb, var(--ink) 60%, var(--paper));
+  --ink-30: color-mix(in srgb, var(--ink) 30%, var(--paper));
+  --ink-18: color-mix(in srgb, var(--ink) 18%, var(--paper));
+  --ink-10: color-mix(in srgb, var(--ink) 10%, var(--paper));
+  --ink-06: color-mix(in srgb, var(--ink) 6%, var(--paper));
+  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ink: #f5f0e6;
+    --paper: #14213d;
+    --backdrop: color-mix(in srgb, var(--paper) 92%, var(--ink));
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme="dark"] {
+  --ink: #f5f0e6;
+  --paper: #14213d;
+  --backdrop: color-mix(in srgb, var(--paper) 92%, var(--ink));
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  --ink: #14213d;
+  --paper: #f5f0e6;
+  --backdrop: color-mix(in srgb, var(--paper) 90%, var(--ink));
+  color-scheme: light;
+}
+
 *,
 *::before,
 *::after {
@@ -8,187 +52,352 @@ html,
 body {
   margin: 0;
   padding: 0;
-  background: #f8fafc;
-  color: #0f172a;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: var(--backdrop);
+  color: var(--ink);
+  font-family: var(--font-sans);
   line-height: 1.5;
   overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: var(--ink);
+  text-underline-offset: 2px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background: var(--ink-10);
+  color: var(--ink);
+  padding: 0.12rem 0.35rem;
+  border-radius: 2px;
+  word-break: break-all;
 }
 
 .rcpt-container {
   width: 100%;
   max-width: 38rem;
   margin: 0 auto;
-  padding: 1.25rem 1rem 2.5rem;
+  padding: 1.15rem 0.9rem 2.75rem;
 }
 
+/* Header & thermal brand bar */
 .rcpt-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
-  margin-bottom: 1rem;
+  margin-bottom: 0.9rem;
+  flex-wrap: wrap;
+}
+
+.rcpt-header-bar {
+  padding-bottom: 0.65rem;
+  border-bottom: 1.5px dashed var(--ink-30);
+}
+
+.rcpt-header-right {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
   flex-wrap: wrap;
 }
 
 .rcpt-brand {
-  font-size: 1.25rem;
-  font-weight: 700;
-  color: #0f172a;
+  font-family: var(--font-mono);
+  font-size: 1.2rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink);
   text-decoration: none;
   margin: 0;
 }
 
+.rcpt-theme-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 0.32rem 0.55rem;
+  background: var(--paper);
+  color: var(--ink);
+  border: 1.5px solid var(--ink);
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.rcpt-theme-btn:hover {
+  background: var(--ink-10);
+}
+
+/* Text stamps */
 .rcpt-pill {
   display: inline-flex;
   align-items: center;
-  font-size: 0.75rem;
-  font-weight: 600;
-  padding: 0.2rem 0.6rem;
-  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 0.18rem 0.5rem;
+  border-radius: 2px;
+  border: 1.5px solid var(--ink);
+  background: var(--ink-10);
+  color: var(--ink);
 }
 
-.rcpt-pill-pending {
-  background: #e2e8f0;
-  color: #334155;
+.rcpt-pill-pending,
+.rcpt-pill-skipped,
+.rcpt-stamp-dashed {
+  background: transparent;
+  border-style: dashed;
+  border-color: var(--ink-60);
+  color: var(--ink-80);
 }
 
 .rcpt-pill-unchanged {
-  background: #dcfce7;
-  color: #166534;
+  background: transparent;
+  border-style: solid;
+  border-color: var(--ink);
+  color: var(--ink);
 }
 
-.rcpt-pill-changed {
-  background: #fef3c7;
-  color: #92400e;
+.rcpt-pill-changed,
+.rcpt-pill-dead,
+.rcpt-stamp-tinted {
+  background: var(--ink-10);
+  border-style: solid;
+  border-color: var(--ink);
+  color: var(--ink);
 }
 
-.rcpt-pill-dead {
-  background: #ffedd5;
-  color: #9a3412;
+.rcpt-pill-blocked,
+.rcpt-stamp-solid {
+  background: var(--ink);
+  border-style: solid;
+  border-color: var(--ink);
+  color: var(--paper);
 }
 
-.rcpt-pill-blocked {
-  background: #fee2e2;
-  color: #991b1b;
-}
-
-.rcpt-pill-skipped {
-  background: #e0e7ff;
-  color: #3730a3;
-}
-
+/* Torn-edge thermal receipt card */
 .rcpt-card {
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
-  border-radius: 10px;
-  padding: 1rem;
-  margin-bottom: 0.875rem;
+  position: relative;
+  background: var(--paper);
+  border: 1px solid var(--ink-30);
+  border-bottom: 0;
+  border-radius: 2px 2px 0 0;
+  padding: 1rem 1rem 1.25rem;
+  margin-bottom: 1.35rem;
+}
+
+.rcpt-card::after {
+  content: "";
+  position: absolute;
+  left: -1px;
+  right: -1px;
+  bottom: -8px;
+  height: 8px;
+  background:
+    linear-gradient(135deg, var(--paper) 50%, transparent 50%) 0 0 / 12px 8px repeat-x,
+    linear-gradient(-135deg, var(--paper) 50%, transparent 50%) 0 0 / 12px 8px repeat-x;
+  filter: drop-shadow(0 1px 0 var(--ink-30));
+  pointer-events: none;
+}
+
+/* Thermal print roll-out animation on newly created link */
+@keyframes rcpt-print-roll {
+  0% {
+    opacity: 0;
+    transform: translateY(-12px);
+    clip-path: inset(0 0 100% 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+    clip-path: inset(0 0 0 0);
+  }
+}
+
+.rcpt-print-in {
+  animation: rcpt-print-roll 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rcpt-print-in {
+    animation: none;
+  }
 }
 
 .rcpt-title {
-  font-size: 1.1rem;
+  font-size: 1.05rem;
   font-weight: 700;
-  margin: 0 0 0.35rem;
+  margin: 0 0 0.4rem;
   word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.rcpt-lead {
+  margin: 0 0 0.5rem;
+  color: var(--ink-80);
+  font-size: 0.94rem;
 }
 
 .rcpt-url {
-  font-size: 0.85rem;
-  color: #475569;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--ink-80);
   word-break: break-all;
   margin: 0 0 0.6rem;
 }
 
 .rcpt-meta {
-  font-size: 0.8rem;
-  color: #64748b;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--ink-60);
   margin: 0.25rem 0;
+  font-variant-numeric: tabular-nums;
 }
 
+.rcpt-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.rcpt-divider {
+  border: 0;
+  border-top: 1px dashed var(--ink-30);
+  margin: 0.75rem 0;
+}
+
+/* Diff excerpts: struck-through old values, inverted ink new values */
 .rcpt-excerpt-box {
-  border-radius: 8px;
+  font-family: var(--font-mono);
+  font-size: 0.86rem;
   padding: 0.65rem 0.75rem;
-  margin-top: 0.5rem;
-  font-size: 0.92rem;
+  margin-top: 0.55rem;
+  border-radius: 2px;
   word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .rcpt-excerpt-before {
-  background: #fef2f2;
-  border: 1px solid #fecaca;
+  background: var(--ink-06);
+  border: 1px dashed var(--ink-30);
+  border-left: 3px dashed var(--ink-60);
 }
 
 .rcpt-excerpt-after {
-  background: #f0fdf4;
-  border: 1px solid #bbf7d0;
+  background: var(--ink-10);
+  border: 1px solid var(--ink-30);
+  border-left: 3px solid var(--ink);
 }
 
 .rcpt-mark-del {
-  background: #fecaca;
-  color: #991b1b;
-  padding: 0 2px;
-  border-radius: 3px;
+  background: var(--ink-18);
+  color: var(--ink);
+  text-decoration: line-through;
+  text-decoration-thickness: 1.5px;
+  padding: 0 3px;
+  border-radius: 2px;
 }
 
 .rcpt-mark-ins {
-  background: #bbf7d0;
-  color: #166534;
-  padding: 0 2px;
-  border-radius: 3px;
+  background: var(--ink);
+  color: var(--paper);
+  font-weight: 600;
+  padding: 0 3px;
+  border-radius: 2px;
 }
 
+/* Actions & buttons */
 .rcpt-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;
   margin-top: 0.75rem;
+  align-items: center;
 }
 
 .rcpt-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 0.55rem 0.85rem;
-  font-size: 0.875rem;
-  font-weight: 600;
-  border-radius: 8px;
-  border: 1px solid #cbd5e1;
-  background: #ffffff;
-  color: #0f172a;
+  padding: 0.5rem 0.8rem;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  border-radius: 2px;
+  border: 1.5px solid var(--ink);
+  background: var(--paper);
+  color: var(--ink);
   cursor: pointer;
   text-decoration: none;
 }
 
+.rcpt-btn:hover:not(:disabled) {
+  background: var(--ink-10);
+}
+
 .rcpt-btn-primary {
-  background: #0f172a;
-  color: #ffffff;
-  border-color: #0f172a;
+  background: var(--ink);
+  color: var(--paper);
+  border-color: var(--ink);
   width: 100%;
-  padding: 0.75rem 1rem;
-  font-size: 0.95rem;
+  padding: 0.72rem 1rem;
+  font-size: 0.9rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.rcpt-btn-primary:hover:not(:disabled) {
+  background: var(--ink-80);
+  border-color: var(--ink-80);
 }
 
 .rcpt-btn:disabled {
-  opacity: 0.6;
+  opacity: 0.5;
   cursor: not-allowed;
+}
+
+.rcpt-btn-danger {
+  border-style: dashed;
+  border-color: var(--ink);
+  color: var(--ink);
+  background: var(--ink-06);
+}
+
+.rcpt-btn[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--paper);
+  border-color: var(--ink);
 }
 
 .rcpt-footer {
   margin-top: 1.5rem;
-  font-size: 0.8rem;
-  color: #64748b;
-}
-
-.rcpt-btn-danger {
-  color: #991b1b;
-  border-color: #fca5a5;
+  padding-top: 0.75rem;
+  border-top: 1px dashed var(--ink-30);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--ink-60);
 }
 
 .rcpt-tight {
   margin-bottom: 0.35rem;
 }
 
+/* Forms */
 .rcpt-form {
   display: grid;
   gap: 0.75rem;
@@ -201,8 +410,9 @@ summary + .rcpt-form {
 
 .rcpt-form label {
   display: grid;
-  gap: 0.25rem;
+  gap: 0.3rem;
   font-weight: 600;
+  font-size: 0.9rem;
   min-width: 0;
 }
 
@@ -213,42 +423,63 @@ summary + .rcpt-form {
 .rcpt-input {
   width: 100%;
   min-width: 0;
-  padding: 0.65rem 0.75rem;
-  font: inherit;
-  font-size: 1rem;
+  padding: 0.62rem 0.72rem;
+  font-family: var(--font-mono);
+  font-size: 0.94rem;
   font-weight: 400;
-  border: 1px solid #94a3b8;
-  border-radius: 6px;
-  background: #ffffff;
-  color: inherit;
+  border: 1.5px solid var(--ink-60);
+  border-radius: 2px;
+  background: var(--paper);
+  color: var(--ink);
 }
 
+.rcpt-input:focus {
+  border-color: var(--ink);
+}
+
+.rcpt-input::placeholder {
+  color: var(--ink-60);
+}
+
+/* Status banners (ink/paper only) */
 .rcpt-error,
-.rcpt-saved {
-  border-radius: 8px;
+.rcpt-saved,
+.rcpt-notice-box {
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+  border-radius: 2px;
   padding: 0.65rem 0.75rem;
-  margin: 0 0 0.875rem;
+  margin: 0 0 0.9rem;
   overflow-wrap: anywhere;
 }
 
 .rcpt-error {
-  background: #fef2f2;
-  border: 1px solid #fecaca;
-  color: #991b1b;
+  background: var(--ink-10);
+  border: 1.5px solid var(--ink);
+  border-left: 4px solid var(--ink);
+  color: var(--ink);
 }
 
 .rcpt-saved {
-  background: #f0fdf4;
-  border: 1px solid #bbf7d0;
-  color: #166534;
+  background: var(--ink-06);
+  border: 1.5px dashed var(--ink);
+  color: var(--ink);
+}
+
+.rcpt-notice-box {
+  background: var(--ink-06);
+  border: 1px dashed var(--ink-60);
+  color: var(--ink);
+  margin: 0;
 }
 
 .rcpt-codes {
-  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+  margin: 0.25rem 0 0;
   padding-left: 1.25rem;
 }
 
-.rcpt-title,
 .rcpt-header a {
   overflow-wrap: anywhere;
 }
@@ -259,8 +490,8 @@ summary + .rcpt-form {
   min-width: 0;
   margin: 0;
   padding: 0.75rem;
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
+  border: 1px dashed var(--ink-30);
+  border-radius: 2px;
 }
 
 .rcpt-columns {
@@ -273,17 +504,14 @@ summary + .rcpt-form {
   margin: 0 0 0.875rem;
 }
 
-.rcpt-btn[aria-pressed="true"] {
-  background: #0f172a;
-  color: #ffffff;
-  border-color: #0f172a;
-}
-
+/* Analytics & charts (ink/paper only) */
 .rcpt-hero {
-  font-size: 2.5rem;
-  font-weight: 700;
+  font-family: var(--font-mono);
+  font-size: 2.35rem;
+  font-weight: 800;
   line-height: 1.1;
   margin: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .rcpt-chart {
@@ -297,9 +525,10 @@ summary + .rcpt-form {
   flex-direction: column;
   justify-content: space-between;
   text-align: right;
-  font-size: 0.75rem;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
   line-height: 1;
-  color: #64748b;
+  color: var(--ink-60);
   font-variant-numeric: tabular-nums;
 }
 
@@ -308,11 +537,10 @@ summary + .rcpt-form {
   min-width: 0;
   display: flex;
   margin: 0.375rem 0;
-  border-bottom: 1px solid #cbd5e1;
-  background: linear-gradient(#e2e8f0 1px, transparent 1px) 0 0 / 100% 50%;
+  border-bottom: 1.5px solid var(--ink);
+  background: linear-gradient(var(--ink-18) 1px, transparent 1px) 0 0 / 100% 50%;
 }
 
-/* The whole slot reacts to the pointer, which is easier to hit than a thin bar. */
 .rcpt-chart-slot {
   flex: 1;
   min-width: 0;
@@ -323,36 +551,38 @@ summary + .rcpt-form {
 }
 
 .rcpt-chart-slot[data-active="true"] {
-  background: rgb(15 23 42 / 6%);
+  background: var(--ink-10);
 }
 
 .rcpt-chart-bar {
   width: 100%;
   max-width: 24px;
-  background: #257de0;
-  border-radius: 4px 4px 0 0;
+  background: var(--ink);
+  border-radius: 1px 1px 0 0;
 }
 
 .rcpt-chart-dates {
   display: flex;
   justify-content: space-between;
-  font-size: 0.75rem;
-  color: #64748b;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--ink-60);
   margin: 0 0 0.75rem 1.5rem;
 }
 
 .rcpt-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.875rem;
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
   font-variant-numeric: tabular-nums;
 }
 
 .rcpt-table th,
 .rcpt-table td {
-  padding: 0.25rem 0.5rem;
+  padding: 0.3rem 0.45rem;
   text-align: right;
-  border-bottom: 1px solid #e2e8f0;
+  border-bottom: 1px dashed var(--ink-30);
 }
 
 .rcpt-table th:first-child {
@@ -365,7 +595,8 @@ summary + .rcpt-form {
   padding: 0;
   display: grid;
   gap: 0.6rem;
-  font-size: 0.9rem;
+  font-family: var(--font-mono);
+  font-size: 0.86rem;
 }
 
 .rcpt-ranking li {
@@ -382,12 +613,12 @@ summary + .rcpt-form {
   grid-column: 1 / -1;
   height: 6px;
   min-width: 2px;
-  background: #257de0;
-  border-radius: 0 3px 3px 0;
+  background: var(--ink);
+  border-radius: 1px;
 }
 
 .rcpt-row {
-  border-top: 1px solid #e2e8f0;
+  border-top: 1px dashed var(--ink-30);
   padding: 0.75rem 0;
 }
 
@@ -398,8 +629,36 @@ summary + .rcpt-form {
   font-weight: 400;
 }
 
+/* QR codes ALWAYS keep a bright paper quiet zone so dark modules scan reliably in dark mode */
 .rcpt-qr {
   display: block;
-  width: 10rem;
-  height: 10rem;
+  width: 11rem;
+  height: 11rem;
+  padding: 0.65rem;
+  background: #f5f0e6;
+  border: 1.5px dashed var(--ink-60);
+  border-radius: 2px;
+}
+
+.rcpt-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+  gap: 0.5rem;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.rcpt-section-h2 {
+  font-family: var(--font-mono);
+  font-size: 0.92rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin: 0 0 0.35rem;
+}
+
+.rcpt-prose {
+  margin: 0;
+  color: var(--ink-80);
+  font-size: 0.93rem;
 }

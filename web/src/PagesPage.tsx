@@ -1,4 +1,5 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
+import { ReceiptHeader } from "./ui";
 import { api, ApiError, errorMessage } from "./api";
 
 interface PageItem {
@@ -72,14 +73,14 @@ export function PagesPage() {
 
   return (
     <main className="rcpt-container">
-      <header className="rcpt-header">
-        <a href="/" className="rcpt-brand">
-          ShortTrace
-        </a>
-        <a href="/account" className="rcpt-btn">
-          Account
-        </a>
-      </header>
+      <ReceiptHeader
+        brand="ShortTrace"
+        right={
+          <a href="/account" className="rcpt-btn">
+            Account
+          </a>
+        }
+      />
       <h1 className="rcpt-title">Link pages</h1>
       <p className="rcpt-meta">One public page that lists several of your short links.</p>
       {error && (
