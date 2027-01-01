@@ -55,7 +55,14 @@ def _percentile(sorted_vals: list[float], pct: float) -> float:
     return sorted_vals[idx]
 
 
-async def run_load_test(url: str, rps: int, duration_seconds: int, concurrency: int) -> int:
+async def run_load_test(
+    url: str,
+    rps: int,
+    duration_seconds: int,
+    concurrency: int,
+    *,
+    allow_errors: bool = False,
+) -> int:
     total_requests = rps * duration_seconds
     latencies_ms: list[float] = []
     errors: list[str] = []
@@ -98,8 +105,9 @@ async def run_load_test(url: str, rps: int, duration_seconds: int, concurrency: 
 
     if errors:
         print(f"Sample errors: {errors[:5]}", file=sys.stderr)
-        return 1
-    if achieved_rps < rps * 0.9:
+        if not allow_errors:
+            return 1
+    if not allow_errors and achieved_rps < rps * 0.9:
         print(f"Achieved RPS {achieved_rps:.1f} below 90% of target {rps}", file=sys.stderr)
         return 1
     return 0
@@ -111,8 +119,23 @@ def main() -> None:
     parser.add_argument("--rps", type=int, default=100, help="Target requests per second")
     parser.add_argument("--duration", type=int, default=10, help="Test duration in seconds")
     parser.add_argument("--concurrency", type=int, default=64, help="Max in-flight requests")
+    parser.add_argument(
+        "--allow-errors",
+        action="store_true",
+        help="Report errors without failing exit code (used for replica-restart failover tests)",
+    )
     args = parser.parse_args()
-    raise SystemExit(asyncio.run(run_load_test(args.url, args.rps, args.duration, args.concurrency)))
+    raise SystemExit(
+        asyncio.run(
+            run_load_test(
+                args.url,
+                args.rps,
+                args.duration,
+                args.concurrency,
+                allow_errors=args.allow_errors,
+            )
+        )
+    )
 
 
 if __name__ == "__main__":

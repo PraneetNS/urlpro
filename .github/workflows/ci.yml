@@ -233,7 +233,7 @@ jobs:
             exit 1
           fi
           echo "Confirmed: docker-compose.prod.yml refuses to start without required secrets."
-      - name: Start production Compose stack on single origin (ports 80 & 443 only)
+      - name: Start production Compose stack on single origin (2 API + 2 Worker replicas, ports 80 & 443 only)
         env:
           SITE_DOMAIN: ":80"
           BASE_URL: http://127.0.0.1
@@ -246,17 +246,22 @@ jobs:
           ADMIN_TOKEN: prod-ci-strong-admin-token-987654
           REMOVAL_CONTACT_EMAIL: abuse@example.com
           BOT_CONTACT_URL: https://example.com/privacy
-          API_WORKERS: "4"
+          API_WORKERS: "2"
         run: |
-          docker compose -f docker-compose.prod.yml up --build -d
+          docker compose -f docker-compose.prod.yml up --build -d --scale api=2 --scale worker=2
           for i in $(seq 1 40); do
-            if curl -fsS http://127.0.0.1:80/health > /tmp/prod_health.json 2>/dev/null; then
+            if curl -fsS http://127.0.0.1:80/ready > /tmp/prod_ready.json 2>/dev/null; then
               break
             fi
             sleep 2
           done
-          cat /tmp/prod_health.json
-          grep -q '"database":"ok"' /tmp/prod_health.json
+          cat /tmp/prod_ready.json
+          grep -q '"status":"ready"' /tmp/prod_ready.json
+          api_count=$(docker compose -f docker-compose.prod.yml ps -q api | wc -l)
+          worker_count=$(docker compose -f docker-compose.prod.yml ps -q worker | wc -l)
+          echo "Running replicas: api=${api_count}, worker=${worker_count}"
+          test "${api_count}" -eq 2
+          test "${worker_count}" -eq 2
       - name: Verify published Docker ports are ONLY 80 and 443 (external port scan)
         env:
           SITE_DOMAIN: ":80"
@@ -294,12 +299,15 @@ jobs:
                   assert rc != 0, f"Port {closed_port} must not be published!"
           print("Verified: only ports 80 and 443 are published; 5432, 8000, 5173 are closed.")
           PY
-      - name: Verify built web static assets, privacy page, and admin metrics
+      - name: Verify built web static assets, privacy/terms pages, readiness, and admin metrics
         env:
           ADMIN_TOKEN: prod-ci-strong-admin-token-987654
         run: |
           curl -fsS http://127.0.0.1:80/ | grep -q '<title>ShortTrace</title>'
           curl -fsS http://127.0.0.1:80/privacy | grep -q '<title>ShortTrace</title>'
+          curl -fsS http://127.0.0.1:80/terms | grep -q '<title>ShortTrace</title>'
+          curl -fsS http://127.0.0.1:80/manifest.webmanifest | grep -q 'share_target'
+          curl -fsS http://127.0.0.1:80/ready | grep -q '"status":"ready"'
           curl -fsS http://127.0.0.1:80/api/info | grep -q 'abuse@example.com'
           curl -fsS -H "Authorization: Bearer ${ADMIN_TOKEN}" http://127.0.0.1:80/api/admin/metrics | grep -q '"jobs_pending"'
       - name: Verify custom domains serve nothing until verified
@@ -337,10 +345,13 @@ jobs:
           docker compose -f docker-compose.prod.yml exec -T backup sh -c 'ls /backups/receipts_*.dump'
           docker compose -f docker-compose.prod.yml exec -T worker test -r /backups
 
+          BACKUP_ENCRYPTION_KEY="ci-backup-aes256-key-987654321"
+          export BACKUP_ENCRYPTION_KEY
           backup_file=$(./scripts/backup_db.sh | tail -n 1)
-          echo "Backup file: ${backup_file}"
+          echo "Encrypted backup file: ${backup_file}"
+          test "${backup_file##*.}" = "enc"
 
-          # Delete all links to prove restore recovers data.
+          # Delete all links to prove encrypted restore recovers data.
           docker compose -f docker-compose.prod.yml exec -T db \
             psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c "TRUNCATE TABLE links CASCADE;"
           gone=$(curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:80/${code}")
@@ -354,7 +365,7 @@ jobs:
           ./scripts/restore_db.sh --check "${backup_file}"
           ./scripts/restore_db.sh --yes "${backup_file}"
           restored=$(curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:80/${code}")
-          echo "Status after restore (expected 302): ${restored}"
+          echo "Status after encrypted restore (expected 302): ${restored}"
           test "${restored}" = "302"
       - name: Load test redirects at 100 requests per second
         env:
@@ -388,6 +399,27 @@ jobs:
           echo "Redirect with Redis stopped (expected 302): ${down}"
           test "${down}" = "302"
           docker compose -f docker-compose.prod.yml start redis
+      - name: Restart one API replica during 100 RPS load test and report errors
+        env:
+          SITE_DOMAIN: ":80"
+          POSTGRES_USER: receipts_prod
+          POSTGRES_PASSWORD: prod-ci-strong-db-password-9876
+          POSTGRES_DB: receipts_prod
+          ADMIN_TOKEN: prod-ci-strong-admin-token-987654
+          REMOVAL_CONTACT_EMAIL: abuse@example.com
+          BOT_CONTACT_URL: https://example.com/privacy
+        run: |
+          create_resp=$(curl -fsS -X POST http://127.0.0.1:80/api/links \
+            -H "Content-Type: application/json" \
+            -d '{"url":"https://example.com/replica-failover-target"}')
+          code=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["code"])' "${create_resp}")
+          api_one=$(docker compose -f docker-compose.prod.yml ps -q api | head -n 1)
+          echo "Starting 100 RPS failover load test while restarting API replica ${api_one}..."
+          python3 scripts/load_test_redirects.py "http://127.0.0.1:80/${code}" --rps 100 --duration 12 --allow-errors &
+          load_pid=$!
+          sleep 4
+          docker restart "${api_one}"
+          wait "${load_pid}"
       - name: Verify the admin login limit holds across all API processes
         run: |
           codes=$(seq 40 | xargs -P 8 -I{} curl -sS -o /dev/null -w "%{http_code}\n" \

@@ -254,3 +254,13 @@ def test_create_url_risk_brand_subdomain_and_lure_words(url: str, expected_level
     code = client.post("/api/links", json={"url": url}).json()["code"]
     preview = client.get(f"/api/links/{code}").json()
     assert preview["risk"]["level"] == expected_level
+
+
+def test_ready_endpoint_returns_200_and_503_when_draining() -> None:
+    client, _ = _make_client()
+    assert client.get("/ready").status_code == 200
+    assert client.get("/ready").json()["status"] == "ready"
+    client.app.state.draining = True  # type: ignore[union-attr]
+    draining = client.get("/ready")
+    assert draining.status_code == 503
+    assert draining.json()["status"] == "draining"

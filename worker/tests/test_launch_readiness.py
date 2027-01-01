@@ -84,3 +84,51 @@ def test_worker_json_logs_redact_tokens_and_alert_notifier_throttles() -> None:
     assert notifier.notify("worker_err", "Crash later") is True
     assert len(sent) == 2
     assert "hidden99" not in str(sent[0]["message"])
+
+
+def test_queue_monitor_fires_alerts_on_stale_backlog_and_failed_jobs() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import create_engine, text
+
+    from worker.monitor import check_queue_and_uptime_alerts
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE jobs (id INTEGER PRIMARY KEY, status TEXT, "
+                "run_at TIMESTAMP, locked_at TIMESTAMP)"
+            )
+        )
+        old = datetime.now(UTC) - timedelta(minutes=15)
+        conn.execute(
+            text("INSERT INTO jobs (status, run_at, locked_at) VALUES ('running', :t, :t)"),
+            {"t": old},
+        )
+        conn.execute(
+            text("INSERT INTO jobs (status, run_at, locked_at) VALUES ('pending', :t, NULL)"),
+            {"t": old},
+        )
+        for _ in range(3):
+            conn.execute(
+                text("INSERT INTO jobs (status, run_at, locked_at) VALUES ('failed', :t, NULL)"),
+                {"t": old},
+            )
+
+    fired: list[str] = []
+    notifier = AlertNotifier(
+        "https://hooks.example.com/q",
+        post_fn=lambda _u, body: fired.append(json.loads(body.decode("utf-8"))["event"]),
+    )
+    events = check_queue_and_uptime_alerts(
+        engine,
+        notifier,
+        stale_lock_seconds=300,
+        max_pending_age_seconds=300,
+        max_failed_jobs=3,
+        uptime_url="",
+    )
+    engine.dispose()
+    assert set(events) == {"queue_stale_locks", "queue_backlog", "queue_failed_spike"}
+    assert set(fired) == set(events)

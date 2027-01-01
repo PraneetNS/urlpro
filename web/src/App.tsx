@@ -9,6 +9,7 @@ import { PreviewPage } from "./PreviewPage";
 import { PrivacyPage } from "./PrivacyPage";
 import { ResetPage } from "./ResetPage";
 import { StatsPage } from "./StatsPage";
+import { TermsPage } from "./TermsPage";
 import { ReceiptHeader } from "./ui";
 
 interface CreatedLink {
@@ -55,6 +56,9 @@ export function App() {
   }
   if (path === "/privacy" || path === "/privacy/" || path === "/removal" || path === "/removal/") {
     return <PrivacyPage />;
+  }
+  if (path === "/terms" || path === "/terms/") {
+    return <TermsPage />;
   }
   if (path === "/account" || path === "/account/") {
     return <AccountPage />;
@@ -363,7 +367,7 @@ function CreateLinkPage() {
 
       <footer className="rcpt-footer">
         Snapshots record what our server saw at a given time.{" "}
-        <a href="/privacy">Privacy &amp; removal contact</a>
+        <a href="/privacy">Privacy &amp; removal</a> · <a href="/terms">Terms &amp; abuse</a>
       </footer>
     </main>
   );

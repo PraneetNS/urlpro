@@ -13,6 +13,7 @@ from worker.backups import find_backup_problem
 from worker.config import WorkerSettings, get_worker_settings
 from worker.hot_cache import CachePurger
 from worker.logging_utils import configure_structured_logging
+from worker.monitor import check_queue_and_uptime_alerts
 from worker.queue import claim_next_job, process_job
 from worker.threats import parse_feeds_setting, update_due_feeds
 
@@ -65,6 +66,12 @@ def run_worker(
                 check_database(engine)
                 if once:
                     break
+                if iterations % 12 == 1:
+                    check_queue_and_uptime_alerts(
+                        engine,
+                        alerts,
+                        stale_lock_seconds=cfg.worker_stale_lock_seconds,
+                    )
                 if cfg.backup_dir and time.monotonic() >= next_backup_check:
                     next_backup_check = time.monotonic() + BACKUP_CHECK_SECONDS
                     problem = find_backup_problem(

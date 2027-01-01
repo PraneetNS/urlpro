@@ -14,7 +14,22 @@ def get_engine() -> Engine:
     global _engine
     if _engine is None:
         settings = get_settings()
-        _engine = create_engine(settings.database_url, pool_pre_ping=True)
+        url = settings.database_url
+        kwargs: dict[str, object] = {"pool_pre_ping": True}
+        if url.startswith("postgresql"):
+            kwargs.update(
+                {
+                    "pool_size": 10,
+                    "max_overflow": 10,
+                    "pool_timeout": 10,
+                    "pool_recycle": 1800,
+                    "connect_args": {
+                        "connect_timeout": 5,
+                        "options": "-c statement_timeout=10000",
+                    },
+                }
+            )
+        _engine = create_engine(url, **kwargs)
     return _engine
 
 

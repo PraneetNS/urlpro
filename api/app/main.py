@@ -2,7 +2,8 @@ import hmac
 import io
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from urllib.parse import urlsplit
@@ -380,7 +381,16 @@ def create_app(
     cache = hot_cache or HotCache(cfg, alerts)
     mail = mailer or Mailer(cfg, alerts)
 
-    app = FastAPI(title="ShortTrace API", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        application.state.draining = False
+        try:
+            yield
+        finally:
+            application.state.draining = True
+
+    app = FastAPI(title="ShortTrace API", version="0.1.0", lifespan=lifespan)
+    app.state.draining = False
 
     app.add_middleware(
         CORSMiddleware,
@@ -487,6 +497,25 @@ def create_app(
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content={"status": "ok", "service": "api", "database": "ok"},
+        )
+
+    @app.get("/ready", tags=["system"])
+    def ready(db: Annotated[Session, Depends(get_db)]) -> JSONResponse:
+        if getattr(app.state, "draining", False):
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "draining", "service": "api"},
+            )
+        try:
+            check_db_connection(db)
+        except SQLAlchemyError:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "not_ready", "service": "api", "database": "error"},
+            )
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"status": "ready", "service": "api", "database": "ok"},
         )
 
     register_account_routes(app, cfg, cache, mail)

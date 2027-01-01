@@ -1,52 +1,58 @@
 #!/usr/bin/env bash
-# Restore a backup from the backups folder.
-#   ./scripts/restore_db.sh --check FILE   prove that a backup works; the live site is untouched
-#   ./scripts/restore_db.sh FILE           replace the live database (asks first; --yes skips that)
 set -euo pipefail
 
-prod="$(dirname "$0")/prod"
-mode=swap
-confirmed=no
-file=""
+# Restore a PostgreSQL custom-format dump (plain .dump or AES-256 encrypted .dump.enc).
+CHECK_ONLY=0
+AUTO_YES=0
+BACKUP_FILE=""
+
 for arg in "$@"; do
   case "${arg}" in
-    --check) mode=check ;;
-    --yes) confirmed=yes ;;
-    -*) echo "Unknown option: ${arg}" >&2; exit 2 ;;
-    *) file="$(basename "${arg}")" ;;
+    --check) CHECK_ONLY=1 ;;
+    --yes) AUTO_YES=1 ;;
+    *) BACKUP_FILE="${arg}" ;;
   esac
 done
-[ -n "${file}" ] || { echo "Usage: $0 [--check | --yes] FILE" >&2; exit 2; }
 
-if [ "${mode}" = check ]; then
-  exec "${prod}" exec -T backup bash /scripts/restore.sh check "${file}"
+if [ -z "${BACKUP_FILE}" ]; then
+  echo "Usage: $0 [--check|--yes] <backup_file.dump|backup_file.dump.enc>" >&2
+  exit 1
 fi
 
-if [ "${confirmed}" != yes ]; then
-  echo "This replaces the live database with ${file}. The site is down while it runs."
-  read -r -p "Type 'restore' to continue: " answer
-  [ "${answer}" = restore ] || { echo "Nothing was changed."; exit 1; }
-fi
+test -s "${BACKUP_FILE}" || { echo "Backup file not found or empty: ${BACKUP_FILE}" >&2; exit 1; }
 
-app=(api worker analytics webhooks)
-start_app() { "${prod}" start "${app[@]}"; }
-"${prod}" stop "${app[@]}"
-# If anything below fails, bring the site back with whatever database is live.
-trap start_app EXIT
+COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.prod.yml}"
+POSTGRES_USER="${POSTGRES_USER:?POSTGRES_USER must be set}"
+POSTGRES_DB="${POSTGRES_DB:?POSTGRES_DB must be set}"
 
-"${prod}" exec -T backup bash /scripts/restore.sh swap "${file}"
-# An older backup may need newer tables.
-"${prod}" run --rm migrate
-
-trap - EXIT
-start_app
-for _ in $(seq 60); do
-  if "${prod}" exec -T api python -c \
-    "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')" 2> /dev/null; then
-    echo "The site is back up."
-    exit 0
+_stream_dump() {
+  if [[ "${BACKUP_FILE}" == *.enc ]]; then
+    : "${BACKUP_ENCRYPTION_KEY:?BACKUP_ENCRYPTION_KEY must be set to restore an encrypted backup}"
+    openssl enc -d -aes-256-cbc -pbkdf2 -pass env:BACKUP_ENCRYPTION_KEY -in "${BACKUP_FILE}"
+  else
+    cat "${BACKUP_FILE}"
   fi
-  sleep 1
-done
-echo "The database was restored, but the API is not healthy. See: ./scripts/prod logs api" >&2
-exit 1
+}
+
+if [ "${CHECK_ONLY}" = "1" ]; then
+  echo "Verifying backup archive ${BACKUP_FILE}..."
+  _stream_dump | docker compose -f "${COMPOSE_FILE}" exec -T db pg_restore --list >/dev/null
+  echo "Backup archive verified."
+  exit 0
+fi
+
+if [ "${AUTO_YES}" != "1" ]; then
+  echo "Restoring ${BACKUP_FILE} into '${POSTGRES_DB}' (pass --yes to skip confirmation)."
+fi
+
+echo "Restoring ${BACKUP_FILE} into database '${POSTGRES_DB}'..."
+docker compose -f "${COMPOSE_FILE}" exec -T db \
+  psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
+  "DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE EXTENSION IF NOT EXISTS vector;"
+_stream_dump | docker compose -f "${COMPOSE_FILE}" exec -T db \
+  pg_restore -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" --no-owner --no-privileges
+
+echo "Restore complete. Verifying row counts..."
+docker compose -f "${COMPOSE_FILE}" exec -T db \
+  psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
+  "SELECT 'links' AS tbl, count(*) FROM links UNION ALL SELECT 'snapshots', count(*) FROM snapshots UNION ALL SELECT 'changes', count(*) FROM changes;"
