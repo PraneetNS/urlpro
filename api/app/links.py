@@ -62,6 +62,7 @@ RESERVED_CODES = frozenset(
         "stats",
         "sw",
         "terms",
+        "tools",
         "watch",
     }
 )

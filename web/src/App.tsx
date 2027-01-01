@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { AccountPage } from "./AccountPage";
 import { AdminPage } from "./AdminPage";
 import { api, API_BASE_URL, linkPage, rememberOwnerToken } from "./api";
@@ -10,8 +10,21 @@ import { PrivacyPage } from "./PrivacyPage";
 import { ResetPage } from "./ResetPage";
 import { StatsPage } from "./StatsPage";
 import { TermsPage } from "./TermsPage";
+import { cleanTrackingParams } from "./tools/linkCleaner";
+import {
+  addToReceiptDrawer,
+  type DrawerReceipt,
+  loadReceiptDrawer,
+  totalCharsSaved,
+} from "./tools/receiptDrawerStorage";
 import { ReceiptHeader } from "./ui";
 import { describeLengthComparison, formatDisplayUrl } from "./urlDisplay";
+
+const XrayPage = lazy(() => import("./tools/XrayPage"));
+const ComparePage = lazy(() => import("./tools/ComparePage"));
+const StealthEditPage = lazy(() => import("./tools/StealthEditPage"));
+const QrStudioPage = lazy(() => import("./tools/QrStudioPage"));
+const ReceiptDrawer = lazy(() => import("./tools/ReceiptDrawer"));
 
 interface CreatedLink {
   code: string;
@@ -73,6 +86,41 @@ export function App() {
   if (path === "/pages" || path === "/pages/") {
     return <PagesPage />;
   }
+  const toolFallback = (
+    <main className="rcpt-container">
+      <div className="rcpt-card">
+        <p className="rcpt-meta">Loading tool…</p>
+      </div>
+    </main>
+  );
+  if (path === "/tools/xray" || path === "/tools/xray/") {
+    return (
+      <Suspense fallback={toolFallback}>
+        <XrayPage />
+      </Suspense>
+    );
+  }
+  if (path === "/tools/compare" || path === "/tools/compare/") {
+    return (
+      <Suspense fallback={toolFallback}>
+        <ComparePage />
+      </Suspense>
+    );
+  }
+  if (path === "/tools/stealth-edit" || path === "/tools/stealth-edit/") {
+    return (
+      <Suspense fallback={toolFallback}>
+        <StealthEditPage />
+      </Suspense>
+    );
+  }
+  if (path === "/tools/qr-studio" || path === "/tools/qr-studio/") {
+    return (
+      <Suspense fallback={toolFallback}>
+        <QrStudioPage />
+      </Suspense>
+    );
+  }
   const manageMatch = /^\/manage\/([A-Za-z0-9_-]+)\/?$/.exec(path);
   if (manageMatch) {
     return <ManagePage code={manageMatch[1]} />;
@@ -99,6 +147,14 @@ function CreateLinkPage() {
   const [domain, setDomain] = useState("");
   const [extraShort, setExtraShort] = useState(false);
   const [checkResult, setCheckResult] = useState<UrlCheckResult | null>(null);
+  const [undoClean, setUndoClean] = useState<{
+    originalUrl: string;
+    removedKeys: string[];
+  } | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerItems, setDrawerItems] = useState<DrawerReceipt[]>(() => loadReceiptDrawer());
+
+  const cleanPreview = useMemo(() => cleanTrackingParams(url), [url]);
 
   useEffect(() => {
     if (sharedPrefill) {
@@ -178,6 +234,14 @@ function CreateLinkPage() {
 
       rememberOwnerToken(data.code, data.owner_token);
       setResult({ ...data, domain: domain || null });
+      setDrawerItems(
+        addToReceiptDrawer({
+          code: data.code,
+          short_url: data.short_url,
+          target_url: data.target_url,
+          domain: domain || null,
+        }),
+      );
     } catch {
       setError("Could not reach the ShortTrace API. Please try again.");
     } finally {
@@ -224,11 +288,57 @@ function CreateLinkPage() {
             required
             placeholder="https://example.com/article"
             value={url}
-            onChange={(e) => setUrl(e.target.value)}
+            onChange={(e) => {
+              setUrl(e.target.value);
+              setUndoClean(null);
+            }}
             disabled={submitting}
             className="rcpt-input"
           />
         </label>
+        {cleanPreview && cleanPreview.removed.length > 0 && (
+          <div role="status" className="rcpt-notice-box" style={{ display: "grid", gap: "0.45rem" }}>
+            <div>
+              <strong>{cleanPreview.removed.length}</strong> known tracking{" "}
+              {cleanPreview.removed.length === 1 ? "parameter" : "parameters"} found:{" "}
+              <code>{cleanPreview.removed.map((p) => `${p.key}=${p.value}`).join(", ")}</code>
+            </div>
+            <div className="rcpt-actions" style={{ marginTop: 0 }}>
+              <button
+                type="button"
+                className="rcpt-btn"
+                onClick={() => {
+                  setUndoClean({
+                    originalUrl: cleanPreview.originalUrl,
+                    removedKeys: cleanPreview.removed.map((p) => p.key),
+                  });
+                  setUrl(cleanPreview.cleanedUrl);
+                }}
+              >
+                Remove tracking params
+              </button>
+            </div>
+          </div>
+        )}
+        {undoClean && (
+          <div role="status" className="rcpt-notice-box" style={{ display: "grid", gap: "0.45rem" }}>
+            <div>
+              Removed tracking params: <code>{undoClean.removedKeys.join(", ")}</code>
+            </div>
+            <div className="rcpt-actions" style={{ marginTop: 0 }}>
+              <button
+                type="button"
+                className="rcpt-btn"
+                onClick={() => {
+                  setUrl(undoClean.originalUrl);
+                  setUndoClean(null);
+                }}
+              >
+                Undo clean
+              </button>
+            </div>
+          </div>
+        )}
         {!slug.trim() && (
           <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", fontSize: "0.85rem" }}>
             <input
@@ -390,6 +500,48 @@ function CreateLinkPage() {
         </section>
         );
       })()}
+
+      <section aria-label="Local browser tools" className="rcpt-card rcpt-form">
+        <div className="rcpt-header rcpt-tight">
+          <h2 className="rcpt-section-h2" style={{ margin: 0 }}>
+            Local tools (offline)
+          </h2>
+          <button
+            type="button"
+            className="rcpt-btn"
+            aria-expanded={drawerOpen}
+            onClick={() => setDrawerOpen((prev) => !prev)}
+          >
+            Receipt drawer ({drawerItems.length} · {totalCharsSaved(drawerItems)} saved)
+          </button>
+        </div>
+        <div className="rcpt-actions" style={{ marginTop: 0 }}>
+          <a href="/tools/xray" className="rcpt-btn">
+            Link X-ray
+          </a>
+          <a href="/tools/compare" className="rcpt-btn">
+            Compare text
+          </a>
+          <a href="/tools/stealth-edit" className="rcpt-btn">
+            Stealth Edit
+          </a>
+          <a href="/tools/qr-studio" className="rcpt-btn">
+            QR studio
+          </a>
+        </div>
+      </section>
+
+      {drawerOpen && (
+        <Suspense
+          fallback={
+            <div className="rcpt-card">
+              <p className="rcpt-meta">Loading drawer…</p>
+            </div>
+          }
+        >
+          <ReceiptDrawer items={drawerItems} onCleared={() => setDrawerItems([])} />
+        </Suspense>
+      )}
 
       <footer className="rcpt-footer">
         Snapshots record what our server saw at a given time.{" "}
