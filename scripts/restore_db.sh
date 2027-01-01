@@ -48,7 +48,7 @@ fi
 echo "Restoring ${BACKUP_FILE} into database '${POSTGRES_DB}'..."
 docker compose -f "${COMPOSE_FILE}" exec -T db \
   psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
-  "DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE EXTENSION IF NOT EXISTS vector;"
+  "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid(); DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE EXTENSION IF NOT EXISTS vector;"
 _stream_dump | docker compose -f "${COMPOSE_FILE}" exec -T db \
   pg_restore -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" --no-owner --no-privileges
 

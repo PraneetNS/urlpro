@@ -351,7 +351,8 @@ jobs:
           echo "Encrypted backup file: ${backup_file}"
           test "${backup_file##*.}" = "enc"
 
-          # Delete all links to prove encrypted restore recovers data.
+          # Pause workers during destructive truncate/restore test, then resume.
+          docker compose -f docker-compose.prod.yml stop worker
           docker compose -f docker-compose.prod.yml exec -T db \
             psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c "TRUNCATE TABLE links CASCADE;"
           gone=$(curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:80/${code}")
@@ -364,6 +365,7 @@ jobs:
             "CREATE TABLE later (link_id bigint REFERENCES links(id));"
           ./scripts/restore_db.sh --check "${backup_file}"
           ./scripts/restore_db.sh --yes "${backup_file}"
+          docker compose -f docker-compose.prod.yml start worker
           restored=$(curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:80/${code}")
           echo "Status after encrypted restore (expected 302): ${restored}"
           test "${restored}" = "302"
