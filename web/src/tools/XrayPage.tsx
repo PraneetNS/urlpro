@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { ReceiptHeader, Stamp } from "../ui";
-import { KNOWN_TRACKING_PARAMS } from "./linkCleaner";
+import { isTrackingParam } from "./linkCleaner";
 
 const SENSITIVE_PARAM_NAMES = new Set([
   "token",
@@ -127,7 +127,7 @@ function analyzeUrl(raw: string): { report: XrayReport | null; error: string | n
         kind: "sensitive",
         note: "Looks like a token, key, or credential. Avoid sharing publicly.",
       });
-    } else if (KNOWN_TRACKING_PARAMS.has(lk)) {
+    } else if (isTrackingParam(key, host)) {
       params.push({
         key,
         value,

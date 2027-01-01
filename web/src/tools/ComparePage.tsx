@@ -1,102 +1,12 @@
 import { useMemo, useState } from "react";
 import { ReceiptHeader, Stamp } from "../ui";
-
-export interface DiffToken {
-  type: "equal" | "del" | "ins";
-  text: string;
-}
-
-function tokenizeWords(input: string): string[] {
-  return input.split(/(\s+)/).filter((part) => part.length > 0);
-}
-
-/**
- * Pure client-side word-level LCS diff. Runs 100% in the browser.
- */
-function diffWords(before: string, after: string): {
-  tokens: DiffToken[];
-  addedWords: number;
-  removedWords: number;
-} {
-  const a = tokenizeWords(before);
-  const b = tokenizeWords(after);
-  const n = a.length;
-  const m = b.length;
-
-  // Guard quadratic DP for very large pastes by falling back to line-level chunks if > 1500 tokens
-  if (n * m > 1_500_000) {
-    const tokens: DiffToken[] = [];
-    if (before) tokens.push({ type: "del", text: before });
-    if (after) tokens.push({ type: "ins", text: after });
-    return {
-      tokens,
-      addedWords: b.filter((t) => /\S/.test(t)).length,
-      removedWords: a.filter((t) => /\S/.test(t)).length,
-    };
-  }
-
-  const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      if (a[i] === b[j]) {
-        dp[i][j] = dp[i + 1][j + 1] + 1;
-      } else {
-        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
-      }
-    }
-  }
-
-  const raw: DiffToken[] = [];
-  let i = 0;
-  let j = 0;
-  let addedWords = 0;
-  let removedWords = 0;
-
-  while (i < n && j < m) {
-    if (a[i] === b[j]) {
-      raw.push({ type: "equal", text: a[i] });
-      i++;
-      j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      raw.push({ type: "del", text: a[i] });
-      if (/\S/.test(a[i])) removedWords++;
-      i++;
-    } else {
-      raw.push({ type: "ins", text: b[j] });
-      if (/\S/.test(b[j])) addedWords++;
-      j++;
-    }
-  }
-  while (i < n) {
-    raw.push({ type: "del", text: a[i] });
-    if (/\S/.test(a[i])) removedWords++;
-    i++;
-  }
-  while (j < m) {
-    raw.push({ type: "ins", text: b[j] });
-    if (/\S/.test(b[j])) addedWords++;
-    j++;
-  }
-
-  // Coalesce adjacent tokens of the same type for clean rendering
-  const tokens: DiffToken[] = [];
-  for (const tok of raw) {
-    const prev = tokens[tokens.length - 1];
-    if (prev && prev.type === tok.type) {
-      prev.text += tok.text;
-    } else {
-      tokens.push({ ...tok });
-    }
-  }
-
-  return { tokens, addedWords, removedWords };
-}
+import { diffText } from "./textDiff";
 
 export default function ComparePage() {
   const [before, setBefore] = useState("");
   const [after, setAfter] = useState("");
 
-  const result = useMemo(() => diffWords(before, after), [before, after]);
+  const result = useMemo(() => diffText(before, after), [before, after]);
   const hasInput = before.length > 0 || after.length > 0;
   const unchanged = hasInput && result.addedWords === 0 && result.removedWords === 0;
 
@@ -201,6 +111,13 @@ export default function ComparePage() {
               </Stamp>
             )}
           </div>
+
+          {result.wordDiffTruncated && (
+            <div role="status" className="rcpt-notice-box">
+              Some changed sections were too large for a word-level diff and are shown as whole
+              blocks.
+            </div>
+          )}
 
           <div className="rcpt-excerpt-box rcpt-excerpt-after" style={{ whiteSpace: "pre-wrap" }}>
             {result.tokens.map((tok, idx) => {

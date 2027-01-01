@@ -46,6 +46,40 @@ describe("1. Link cleaner on create form", () => {
     fireEvent.click(screen.getByRole("button", { name: /undo clean/i }));
     expect(input.value).toBe(dirtyUrl);
   });
+
+  it("edits raw query string byte-for-byte (%20, bare flags, ~, repeated keys, signed URL) and scopes 'si' to YouTube/Spotify", () => {
+    // 1) %20, bare flag, ~, repeated keys, and fragment must stay byte-for-byte identical
+    const tricky =
+      "https://example.com/search?q=hello%20world&debug&tilde=~user&tag=a&utm_source=x&tag=b&fbclid=9#sec%20~1";
+    const res = cleanTrackingParams(tricky);
+    expect(res?.removed.map((r) => r.key)).toEqual(["utm_source", "fbclid"]);
+    expect(res?.cleanedUrl).toBe(
+      "https://example.com/search?q=hello%20world&debug&tilde=~user&tag=a&tag=b#sec%20~1",
+    );
+
+    // 2) Signed URL: every kept parameter stays byte-for-byte identical
+    const signed =
+      "https://bucket.s3.amazonaws.com/file%20name.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIA%2F20270101&utm_campaign=share&X-Amz-Signature=ab%2Bcd%2Fef%3D%3D&gclid=xyz#page=2";
+    const signedRes = cleanTrackingParams(signed);
+    expect(signedRes?.removed.map((r) => r.key)).toEqual(["utm_campaign", "gclid"]);
+    expect(signedRes?.cleanedUrl).toBe(
+      "https://bucket.s3.amazonaws.com/file%20name.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIA%2F20270101&X-Amz-Signature=ab%2Bcd%2Fef%3D%3D#page=2",
+    );
+
+    // 3) 'si' is stripped on YouTube and Spotify, but KEPT on unrelated hosts
+    expect(cleanTrackingParams("https://youtu.be/dQw4w9WgXcQ?si=track123&t=42")?.cleanedUrl).toBe(
+      "https://youtu.be/dQw4w9WgXcQ?t=42",
+    );
+    expect(
+      cleanTrackingParams("https://www.youtube.com/watch?v=abc123&si=track456")?.cleanedUrl,
+    ).toBe("https://www.youtube.com/watch?v=abc123");
+    expect(
+      cleanTrackingParams("https://open.spotify.com/track/123?si=spot789")?.cleanedUrl,
+    ).toBe("https://open.spotify.com/track/123");
+    const nonTrackerSi = cleanTrackingParams("https://example.com/item?si=42&utm_medium=email");
+    expect(nonTrackerSi?.removed.map((r) => r.key)).toEqual(["utm_medium"]);
+    expect(nonTrackerSi?.cleanedUrl).toBe("https://example.com/item?si=42");
+  });
 });
 
 describe("2. Link X-ray (zero network requests, never says 'safe')", () => {
@@ -95,6 +129,46 @@ describe("3. Compare (word-level diff, zero network requests)", () => {
     expect(ins.join(" ")).toContain("$20");
     expect(ins.join(" ")).toContain("without");
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("diffs two 20,000-word texts with one small edit quickly and highlights only the changed word", () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+      throw new Error("Compare must never call fetch");
+    });
+
+    const paragraphs = Array.from(
+      { length: 1000 },
+      (_, i) =>
+        `Paragraph ${i} explains the standard service terms and conditions for account holders number ${i} across all regions and billing cycles.`,
+    );
+    const before20k = paragraphs.join("\n");
+    const afterParagraphs = [...paragraphs];
+    afterParagraphs[500] = afterParagraphs[500].replace("standard", "revised");
+    const after20k = afterParagraphs.join("\n");
+
+    const t0 = performance.now();
+    const { container } = render(<ComparePage />);
+    fireEvent.change(screen.getByLabelText(/before text/i), { target: { value: before20k } });
+    fireEvent.change(screen.getByLabelText(/after text/i), { target: { value: after20k } });
+    const elapsedMs = performance.now() - t0;
+
+    expect(elapsedMs).toBeLessThan(2000);
+    const dels = Array.from(container.querySelectorAll("del")).map((el) => el.textContent?.trim());
+    const ins = Array.from(container.querySelectorAll("ins")).map((el) => el.textContent?.trim());
+    expect(dels).toEqual(["standard"]);
+    expect(ins).toEqual(["revised"]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("announces on screen when a changed block is too large for a word-level diff", () => {
+    const bigBefore = Array.from({ length: 1200 }, (_, i) => `oldword${i}`).join(" ");
+    const bigAfter = Array.from({ length: 1200 }, (_, i) => `newword${i}`).join(" ");
+
+    render(<ComparePage />);
+    fireEvent.change(screen.getByLabelText(/before text/i), { target: { value: bigBefore } });
+    fireEvent.change(screen.getByLabelText(/after text/i), { target: { value: bigAfter } });
+
+    expect(screen.getByText(/too large for a word-level diff/i)).toBeInTheDocument();
   });
 });
 

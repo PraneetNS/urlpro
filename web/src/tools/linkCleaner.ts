@@ -1,6 +1,7 @@
 /**
- * Client-side link cleaner: strips ONLY known tracking parameters.
- * Unknown parameters are NEVER removed. Runs 100% in the browser.
+ * Client-side link cleaner: removes ONLY known tracking parameters by editing the
+ * raw query string directly. Every kept parameter and the fragment stay byte-for-byte
+ * identical. Unknown parameters are NEVER removed. Runs 100% in the browser.
  */
 
 export const KNOWN_TRACKING_PARAMS: ReadonlySet<string> = new Set([
@@ -28,7 +29,6 @@ export const KNOWN_TRACKING_PARAMS: ReadonlySet<string> = new Set([
   "mc_eid",
   "igshid",
   "igsh",
-  "si",
   "spm",
   "ref_src",
   "ref_url",
@@ -46,6 +46,32 @@ export const KNOWN_TRACKING_PARAMS: ReadonlySet<string> = new Set([
   "scid",
   "zanpid",
 ]);
+
+const SI_TRACKING_DOMAIN_SUFFIXES = ["youtube.com", "youtu.be", "spotify.com"] as const;
+
+function hostMatchesDomain(hostname: string, domain: string): boolean {
+  const clean = hostname.toLowerCase().replace(/\.$/, "");
+  return clean === domain || clean.endsWith(`.${domain}`);
+}
+
+export function isTrackingParam(paramKey: string, hostname: string): boolean {
+  const lower = paramKey.toLowerCase();
+  if (KNOWN_TRACKING_PARAMS.has(lower)) {
+    return true;
+  }
+  if (lower === "si") {
+    return SI_TRACKING_DOMAIN_SUFFIXES.some((domain) => hostMatchesDomain(hostname, domain));
+  }
+  return false;
+}
+
+function safeDecode(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
 
 export interface RemovedParam {
   key: string;
@@ -74,22 +100,60 @@ export function cleanTrackingParams(rawUrl: string): CleanUrlResult | null {
     return null;
   }
 
+  // Split raw URL without re-encoding so kept params and fragment stay byte-for-byte identical.
+  const hashIdx = trimmed.indexOf("#");
+  const beforeHash = hashIdx === -1 ? trimmed : trimmed.slice(0, hashIdx);
+  const rawFragment = hashIdx === -1 ? "" : trimmed.slice(hashIdx);
+
+  const queryIdx = beforeHash.indexOf("?");
+  if (queryIdx === -1) {
+    return {
+      originalUrl: trimmed,
+      cleanedUrl: trimmed,
+      removed: [],
+      keptCount: 0,
+    };
+  }
+
+  const base = beforeHash.slice(0, queryIdx);
+  const rawQuery = beforeHash.slice(queryIdx + 1);
+  if (!rawQuery) {
+    return {
+      originalUrl: trimmed,
+      cleanedUrl: trimmed,
+      removed: [],
+      keptCount: 0,
+    };
+  }
+
+  const hostname = parsed.hostname;
   const removed: RemovedParam[] = [];
-  const kept = new URLSearchParams();
-  for (const [key, value] of parsed.searchParams.entries()) {
-    if (KNOWN_TRACKING_PARAMS.has(key.toLowerCase())) {
-      removed.push({ key, value });
+  const keptSegments: string[] = [];
+
+  for (const segment of rawQuery.split("&")) {
+    if (segment === "") {
+      keptSegments.push(segment);
+      continue;
+    }
+    const eqIdx = segment.indexOf("=");
+    const rawKey = eqIdx === -1 ? segment : segment.slice(0, eqIdx);
+    const rawVal = eqIdx === -1 ? "" : segment.slice(eqIdx + 1);
+    const decodedKey = safeDecode(rawKey);
+
+    if (isTrackingParam(decodedKey, hostname)) {
+      removed.push({ key: decodedKey, value: safeDecode(rawVal) });
     } else {
-      kept.append(key, value);
+      keptSegments.push(segment);
     }
   }
 
-  const next = new URL(parsed.toString());
-  next.search = kept.toString();
+  const cleanedUrl =
+    keptSegments.length > 0 ? `${base}?${keptSegments.join("&")}${rawFragment}` : `${base}${rawFragment}`;
+
   return {
     originalUrl: trimmed,
-    cleanedUrl: next.toString(),
+    cleanedUrl,
     removed,
-    keptCount: Array.from(kept.keys()).length,
+    keptCount: keptSegments.filter((s) => s !== "").length,
   };
 }
