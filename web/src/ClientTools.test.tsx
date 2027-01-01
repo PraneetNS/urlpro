@@ -170,6 +170,109 @@ describe("3. Compare (word-level diff, zero network requests)", () => {
 
     expect(screen.getByText(/too large for a word-level diff/i)).toBeInTheDocument();
   });
+
+  it("handles 1,500 lines with one-word edits on lines 4 and 1401 (1 added & 1 removed per edit)", async () => {
+    const lines = Array.from(
+      { length: 1500 },
+      (_, i) => `Line ${i + 1}: standard service clause for account ${i + 1}.`,
+    );
+    const before = lines.join("\n");
+    const edited = [...lines];
+    edited[3] = edited[3].replace("standard", "premium"); // line 4 (1-indexed)
+    edited[1400] = edited[1400].replace("standard", "revised"); // line 1401 (1-indexed)
+    const after = edited.join("\n");
+
+    const { container } = render(<ComparePage />);
+    fireEvent.change(screen.getByLabelText(/before text/i), { target: { value: before } });
+    fireEvent.change(screen.getByLabelText(/after text/i), { target: { value: after } });
+
+    await waitFor(() => {
+      expect(screen.getByText(/\+2 \/ -2 WORDS/i)).toBeInTheDocument();
+    });
+    const dels = Array.from(container.querySelectorAll("del")).map((el) => el.textContent?.trim());
+    const ins = Array.from(container.querySelectorAll("ins")).map((el) => el.textContent?.trim());
+    expect(dels).toEqual(["standard", "standard"]);
+    expect(ins).toEqual(["premium", "revised"]);
+  });
+
+  it("handles many scattered edits across 1,000 lines and moved paragraphs accurately", async () => {
+    // 1) 25 scattered one-word edits across 1,000 lines
+    const lines = Array.from(
+      { length: 1000 },
+      (_, i) => `Row ${i + 1} keeps alpha value for record ${i + 1}.`,
+    );
+    const scattered = [...lines];
+    for (let idx = 10; idx < 1000; idx += 40) {
+      scattered[idx] = scattered[idx].replace("alpha", "beta");
+    }
+    const expectedEdits = 25;
+
+    const { unmount } = render(<ComparePage />);
+    fireEvent.change(screen.getByLabelText(/before text/i), {
+      target: { value: lines.join("\n") },
+    });
+    fireEvent.change(screen.getByLabelText(/after text/i), {
+      target: { value: scattered.join("\n") },
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(new RegExp(`\\+${expectedEdits} / -${expectedEdits} WORDS`, "i")),
+      ).toBeInTheDocument();
+    });
+    unmount();
+
+    // 2) Moved paragraph: paragraph 1 moved to the end while middle paragraphs stay equal
+    const paras = Array.from(
+      { length: 30 },
+      (_, i) => `Paragraph ${i + 1} describes policy section ${i + 1} in clear detail.`,
+    );
+    const moved = [...paras.slice(1), paras[0]];
+    const { container } = render(<ComparePage />);
+    fireEvent.change(screen.getByLabelText(/before text/i), {
+      target: { value: paras.join("\n") },
+    });
+    fireEvent.change(screen.getByLabelText(/after text/i), {
+      target: { value: moved.join("\n") },
+    });
+
+    await waitFor(() => {
+      const dels = Array.from(container.querySelectorAll("del")).map((el) => el.textContent ?? "");
+      const ins = Array.from(container.querySelectorAll("ins")).map((el) => el.textContent ?? "");
+      expect(dels.join("")).toContain("Paragraph 1 describes policy section 1");
+      expect(ins.join("")).toContain("Paragraph 1 describes policy section 1");
+      // Middle paragraph 15 must NOT be marked deleted or inserted
+      expect(dels.join("")).not.toContain("Paragraph 15");
+      expect(ins.join("")).not.toContain("Paragraph 15");
+    });
+  });
+
+  it("terminates a slow Web Worker after the time limit and shows a clear give-up message", async () => {
+    const terminate = vi.fn();
+    class _HangingWorker {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: ((ev: ErrorEvent) => void) | null = null;
+      postMessage() {
+        // Intentionally never responds to trigger timeout
+      }
+      terminate() {
+        terminate();
+      }
+    }
+    vi.stubGlobal("Worker", _HangingWorker);
+    try {
+      render(<ComparePage timeoutMs={40} />);
+      fireEvent.change(screen.getByLabelText(/before text/i), { target: { value: "hello world" } });
+      fireEvent.change(screen.getByLabelText(/after text/i), { target: { value: "hello there" } });
+
+      await waitFor(() => {
+        expect(screen.getByRole("alert")).toHaveTextContent(/timed out/i);
+      });
+      expect(terminate).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe("4. Spot the Stealth Edit daily puzzle", () => {
