@@ -15,11 +15,12 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 
 from worker.alerts import AlertNotifier
 from worker.config import WorkerSettings, get_worker_settings
+from worker.db import create_worker_engine
 from worker.fetcher import FetchBlockedError, post_json
 from worker.logging_utils import configure_structured_logging
 
@@ -152,6 +153,27 @@ def deliver_next(
     return status
 
 
+def next_delivery_wakeup_seconds(
+    engine: Engine,
+    *,
+    max_sleep_seconds: float = 300.0,
+    now: datetime | None = None,
+) -> float:
+    """Sleep until the next pending webhook delivery is due (bounded by max_sleep_seconds)."""
+    current = now or datetime.now(UTC)
+    with engine.connect() as conn:
+        next_due = conn.execute(
+            text("SELECT MIN(next_attempt_at) FROM deliveries WHERE status = 'pending'")
+        ).scalar_one_or_none()
+    if next_due is None:
+        return max(1.0, float(max_sleep_seconds))
+    dt = datetime.fromisoformat(next_due) if isinstance(next_due, str) else next_due
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    delta = (dt - current).total_seconds()
+    return 0.0 if delta <= 0 else min(float(max_sleep_seconds), max(1.0, delta))
+
+
 def prune_deliveries(engine: Engine) -> None:
     with engine.begin() as conn:
         conn.execute(
@@ -168,7 +190,7 @@ def run(settings: WorkerSettings | None = None) -> None:
     cfg = settings or get_worker_settings()
     cfg.validate_production_config()
     alerts = AlertNotifier(cfg.alert_webhook_url, service="webhooks")
-    engine = create_engine(cfg.database_url, pool_pre_ping=True)
+    engine = create_worker_engine(cfg.database_url)
     running = True
 
     def _stop(_signum: int, _frame: object) -> None:
@@ -178,14 +200,19 @@ def run(settings: WorkerSettings | None = None) -> None:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     next_prune = 0.0
-    logger.info("Webhook sender started.")
+    logger.info("Webhook sender started (idle sleep=%ss).", cfg.worker_idle_sleep_seconds)
     while running:
         try:
             if time.monotonic() >= next_prune:
                 prune_deliveries(engine)
                 next_prune = time.monotonic() + 3600
             if deliver_next(engine) is None:
-                time.sleep(cfg.worker_poll_interval_seconds)
+                sleep_for = next_delivery_wakeup_seconds(
+                    engine, max_sleep_seconds=cfg.worker_idle_sleep_seconds
+                )
+                deadline = time.monotonic() + sleep_for
+                while running and time.monotonic() < deadline:
+                    time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
         except Exception as exc:
             logger.exception("Webhook loop failed; will retry.")
             alerts.notify("webhook_loop_exception", f"Webhook loop error: {exc}")

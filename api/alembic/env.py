@@ -1,3 +1,4 @@
+import os
 from logging.config import fileConfig
 
 from alembic import context
@@ -15,7 +16,15 @@ target_metadata = Base.metadata
 
 
 def get_database_url() -> str:
-    return config.get_main_option("sqlalchemy.url") or get_settings().database_url
+    """Prefer DIRECT_DATABASE_URL (non-pooled) for migrations; fall back to DATABASE_URL."""
+    configured = config.get_main_option("sqlalchemy.url")
+    if configured:
+        return configured
+    direct = os.environ.get("DIRECT_DATABASE_URL", "").strip()
+    if direct:
+        return direct
+    settings = get_settings()
+    return settings.direct_database_url.strip() or settings.database_url
 
 
 def run_migrations_offline() -> None:

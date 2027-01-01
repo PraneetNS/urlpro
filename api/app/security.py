@@ -3,12 +3,14 @@ import hmac
 import secrets
 import string
 
-CODE_LENGTH = 7
+CODE_LENGTH = 5
+OPT_IN_SHORT_CODE_LENGTH = 4
+TOKEN_URL_CODE_LENGTH = 10
 CODE_ALPHABET = string.ascii_letters + string.digits
 
 
-def generate_code() -> str:
-    return "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
+def generate_code(length: int = CODE_LENGTH) -> str:
+    return "".join(secrets.choice(CODE_ALPHABET) for _ in range(length))
 
 
 def generate_owner_token() -> str:

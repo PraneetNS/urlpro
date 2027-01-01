@@ -2,24 +2,35 @@
 # Runs in the "backup" container.
 #   backup.sh loop   back up whenever the newest backup is older than BACKUP_INTERVAL_HOURS
 #   backup.sh once   back up now; the last line printed is the file name
-# The database is chosen with the usual PGHOST, PGUSER, PGPASSWORD and PGDATABASE.
+# Uses DIRECT_DATABASE_URL (direct Neon connection) when set, or standard PG* env vars.
 set -euo pipefail
 # Backups hold email addresses and private page text: only root may read them.
 umask 077
 
 BACKUP_DIR="${BACKUP_DIR:-/backups}"
 INTERVAL_HOURS="${BACKUP_INTERVAL_HOURS:-24}"
-RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-14}"
+RETENTION_DAYS="${RETENTION_DAYS:-14}"
+
+_pg_conn_url() {
+  if [ -n "${DIRECT_DATABASE_URL:-}" ]; then
+    echo "${DIRECT_DATABASE_URL/postgresql+psycopg:\/\//postgresql:\/\/}"
+  fi
+}
 
 backup_once() {
   # A manual backup and the scheduled one take turns.
   exec 9>"${BACKUP_DIR}/.lock"
   flock 9
 
-  local name partial
+  local name partial conn_url
   name="receipts_$(date -u +%Y%m%dT%H%M%SZ).dump"
   partial="${BACKUP_DIR}/.partial"
-  pg_dump --format=custom --compress=6 --no-owner --no-privileges --file="${partial}"
+  conn_url="$(_pg_conn_url)"
+  if [ -n "${conn_url}" ]; then
+    pg_dump --dbname="${conn_url}" --format=custom --compress=6 --no-owner --no-privileges --file="${partial}"
+  else
+    pg_dump --format=custom --compress=6 --no-owner --no-privileges --file="${partial}"
+  fi
   # A file only gets its real name once it is complete and readable.
   pg_restore --list "${partial}" > /dev/null
   mv "${partial}" "${BACKUP_DIR}/${name}"

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Restore a PostgreSQL custom-format dump (plain .dump or AES-256 encrypted .dump.enc).
+# Restore a PostgreSQL custom-format dump (plain .dump or AES-256 encrypted .dump.enc)
+# via DIRECT_DATABASE_URL using the backup container's matching pg_restore/psql tools.
 CHECK_ONLY=0
 AUTO_YES=0
 BACKUP_FILE=""
@@ -21,9 +22,18 @@ fi
 
 test -s "${BACKUP_FILE}" || { echo "Backup file not found or empty: ${BACKUP_FILE}" >&2; exit 1; }
 
-COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.prod.yml}"
-POSTGRES_USER="${POSTGRES_USER:?POSTGRES_USER must be set}"
-POSTGRES_DB="${POSTGRES_DB:?POSTGRES_DB must be set}"
+COMPOSE_ARGS=()
+if [ -n "${COMPOSE_FILE:-}" ]; then
+  IFS=':' read -ra _files <<< "${COMPOSE_FILE}"
+  for f in "${_files[@]}"; do
+    COMPOSE_ARGS+=(-f "$f")
+  done
+else
+  COMPOSE_ARGS+=(-f docker-compose.prod.yml)
+fi
+
+DIRECT_URL="${DIRECT_DATABASE_URL:?DIRECT_DATABASE_URL must be set}"
+PG_URL="${DIRECT_URL/postgresql+psycopg:\/\//postgresql:\/\/}"
 
 _stream_dump() {
   if [[ "${BACKUP_FILE}" == *.enc ]]; then
@@ -36,23 +46,23 @@ _stream_dump() {
 
 if [ "${CHECK_ONLY}" = "1" ]; then
   echo "Verifying backup archive ${BACKUP_FILE}..."
-  _stream_dump | docker compose -f "${COMPOSE_FILE}" exec -T db pg_restore --list >/dev/null
+  _stream_dump | docker compose "${COMPOSE_ARGS[@]}" exec -T backup pg_restore --list >/dev/null
   echo "Backup archive verified."
   exit 0
 fi
 
 if [ "${AUTO_YES}" != "1" ]; then
-  echo "Restoring ${BACKUP_FILE} into '${POSTGRES_DB}' (pass --yes to skip confirmation)."
+  echo "Restoring ${BACKUP_FILE} via DIRECT_DATABASE_URL (pass --yes to skip confirmation)."
 fi
 
-echo "Restoring ${BACKUP_FILE} into database '${POSTGRES_DB}'..."
-docker compose -f "${COMPOSE_FILE}" exec -T db \
-  psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
+echo "Restoring ${BACKUP_FILE}..."
+docker compose "${COMPOSE_ARGS[@]}" exec -T backup \
+  psql "${PG_URL}" -c \
   "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid(); DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE EXTENSION IF NOT EXISTS vector;"
-_stream_dump | docker compose -f "${COMPOSE_FILE}" exec -T db \
-  pg_restore -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" --no-owner --no-privileges
+_stream_dump | docker compose "${COMPOSE_ARGS[@]}" exec -T backup \
+  pg_restore --dbname="${PG_URL}" --no-owner --no-privileges
 
 echo "Restore complete. Verifying row counts..."
-docker compose -f "${COMPOSE_FILE}" exec -T db \
-  psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
+docker compose "${COMPOSE_ARGS[@]}" exec -T backup \
+  psql "${PG_URL}" -c \
   "SELECT 'links' AS tbl, count(*) FROM links UNION ALL SELECT 'snapshots', count(*) FROM snapshots UNION ALL SELECT 'changes', count(*) FROM changes;"

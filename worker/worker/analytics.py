@@ -15,11 +15,12 @@ import uuid
 from datetime import datetime
 
 import redis
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 
 from worker.alerts import AlertNotifier
 from worker.config import WorkerSettings, get_worker_settings
+from worker.db import create_worker_engine
 from worker.logging_utils import configure_structured_logging
 from worker.webhooks import queue_event
 
@@ -181,7 +182,7 @@ def run(settings: WorkerSettings | None = None) -> None:
     if not cfg.redis_url:
         raise ValueError("REDIS_URL must be set for the analytics worker.")
     alerts = AlertNotifier(cfg.alert_webhook_url, service="analytics")
-    engine = create_engine(cfg.database_url, pool_pre_ping=True)
+    engine = create_worker_engine(cfg.database_url)
     client = redis.Redis.from_url(cfg.redis_url, socket_timeout=10, decode_responses=True)
     running = True
 

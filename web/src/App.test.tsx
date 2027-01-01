@@ -40,7 +40,9 @@ describe("App create page", () => {
     fireEvent.click(screen.getByRole("button", { name: /create short link/i }));
 
     await waitFor(() => {
-      expect(screen.getByRole("link", { name: "http://localhost:8000/Ab12Cd3" })).toBeInTheDocument();
+      const link = screen.getByRole("link", { name: "localhost:8000/Ab12Cd3" });
+      expect(link).toBeInTheDocument();
+      expect(link).toHaveAttribute("href", "http://localhost:8000/Ab12Cd3");
     });
     expect(screen.getByText("secret-owner-token-123")).toBeInTheDocument();
     expect(screen.getByText(/shown only once/i)).toBeInTheDocument();

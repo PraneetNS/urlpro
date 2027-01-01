@@ -55,6 +55,138 @@ class ClaimedJob:
     first_failure_at: datetime | None = None
 
 
+def next_job_wakeup_seconds(
+    engine: Engine,
+    *,
+    stale_lock_seconds: int = DEFAULT_STALE_LOCK_SECONDS,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    max_sleep_seconds: float = 300.0,
+    now: datetime | None = None,
+) -> float:
+    """Return how many seconds to sleep until the next job is due (bounded by max_sleep_seconds).
+
+    Avoids constant polling so serverless databases (Neon) can auto-suspend while idle.
+    """
+    current_time = now or datetime.now(UTC)
+    with engine.connect() as conn:
+        next_pending = conn.execute(
+            text(
+                """
+                SELECT MIN(run_at)
+                FROM jobs
+                WHERE status = 'pending' AND attempts < :max_attempts
+                """
+            ),
+            {"max_attempts": max_attempts},
+        ).scalar_one_or_none()
+        oldest_running = conn.execute(
+            text(
+                """
+                SELECT MIN(locked_at)
+                FROM jobs
+                WHERE status = 'running' AND locked_at IS NOT NULL AND attempts < :max_attempts
+                """
+            ),
+            {"max_attempts": max_attempts},
+        ).scalar_one_or_none()
+
+    candidates: list[datetime] = []
+    for raw_dt, extra in ((next_pending, 0), (oldest_running, stale_lock_seconds)):
+        if raw_dt is None:
+            continue
+        if isinstance(raw_dt, str):
+            dt = datetime.fromisoformat(raw_dt)
+        else:
+            dt = raw_dt
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        candidates.append(dt + timedelta(seconds=extra))
+
+    if not candidates:
+        return max(1.0, float(max_sleep_seconds))
+
+    earliest = min(candidates)
+    delta = (earliest - current_time).total_seconds()
+    if delta <= 0:
+        return 0.0
+    return min(float(max_sleep_seconds), max(1.0, delta))
+
+
+def prune_snapshots_in_tx(conn: Connection, *, link_id: int | None = None) -> int:
+    """Delete superseded snapshots, keeping:
+    - the first accepted snapshot (per link_id, destination_rev)
+    - the latest accepted snapshot (per link_id, destination_rev)
+    - all pending candidates (is_candidate = TRUE)
+    - any snapshot referenced by changes or net_changes
+    """
+    scope_clause = "WHERE link_id = :link_id" if link_id is not None else ""
+    params: dict[str, object] = {"link_id": link_id} if link_id is not None else {}
+
+    rows = (
+        conn.execute(
+            text(
+                f"""
+                SELECT id, link_id, destination_rev, is_candidate
+                FROM snapshots
+                {scope_clause}
+                ORDER BY link_id ASC, destination_rev ASC, fetched_at ASC, id ASC
+                """
+            ),
+            params,
+        )
+        .mappings()
+        .all()
+    )
+    if not rows:
+        return 0
+
+    keep_ids: set[int] = set()
+    accepted_by_group: dict[tuple[int, int], list[int]] = {}
+    all_ids: set[int] = set()
+    for row in rows:
+        sid = int(row["id"])
+        all_ids.add(sid)
+        if row["is_candidate"]:
+            keep_ids.add(sid)
+        else:
+            key = (int(row["link_id"]), int(row["destination_rev"] or 0))
+            accepted_by_group.setdefault(key, []).append(sid)
+
+    for group_ids in accepted_by_group.values():
+        keep_ids.add(group_ids[0])  # first accepted snapshot
+        keep_ids.add(group_ids[-1])  # latest accepted snapshot
+
+    for table in ("changes", "net_changes"):
+        ref_scope = "WHERE link_id = :link_id" if link_id is not None else ""
+        ref_rows = conn.execute(
+            text(f"SELECT from_snapshot, to_snapshot FROM {table} {ref_scope}"),
+            params,
+        ).all()
+        for from_id, to_id in ref_rows:
+            if from_id is not None:
+                keep_ids.add(int(from_id))
+            if to_id is not None:
+                keep_ids.add(int(to_id))
+
+    delete_ids = sorted(all_ids - keep_ids)
+    if not delete_ids:
+        return 0
+
+    placeholders = ", ".join(f":id_{i}" for i in range(len(delete_ids)))
+    del_params = {f"id_{i}": sid for i, sid in enumerate(delete_ids)}
+    result = conn.execute(
+        text(f"DELETE FROM snapshots WHERE id IN ({placeholders})"),
+        del_params,
+    )
+    return int(result.rowcount or len(delete_ids))
+
+
+def prune_snapshots(engine: Engine, *, link_id: int | None = None) -> int:
+    """Prune superseded snapshots across one link or the whole database."""
+    with engine.begin() as conn:
+        return prune_snapshots_in_tx(conn, link_id=link_id)
+
+
 def claim_next_job(
     engine: Engine,
     *,
@@ -1229,6 +1361,7 @@ def process_job(
                 job_type="recheck",
                 run_at=compute_next_check_at(created_at, current_time),
             )
+            prune_snapshots_in_tx(conn, link_id=job.link_id)
         return "completed"
     except ThreatBlockedError as exc:
         with engine.begin() as conn:

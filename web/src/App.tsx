@@ -11,6 +11,7 @@ import { ResetPage } from "./ResetPage";
 import { StatsPage } from "./StatsPage";
 import { TermsPage } from "./TermsPage";
 import { ReceiptHeader } from "./ui";
+import { describeLengthComparison, formatDisplayUrl } from "./urlDisplay";
 
 interface CreatedLink {
   code: string;
@@ -96,6 +97,7 @@ function CreateLinkPage() {
   const [domains, setDomains] = useState<string[] | null>(null);
   const [slug, setSlug] = useState("");
   const [domain, setDomain] = useState("");
+  const [extraShort, setExtraShort] = useState(false);
   const [checkResult, setCheckResult] = useState<UrlCheckResult | null>(null);
 
   useEffect(() => {
@@ -164,6 +166,7 @@ function CreateLinkPage() {
           url: trimmed,
           ...(slug.trim() && { slug: slug.trim() }),
           ...(domain && { domain }),
+          ...(extraShort && !slug.trim() && { short_code_length: 4 }),
         }),
       });
 
@@ -226,6 +229,22 @@ function CreateLinkPage() {
             className="rcpt-input"
           />
         </label>
+        {!slug.trim() && (
+          <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", fontSize: "0.85rem" }}>
+            <input
+              type="checkbox"
+              checked={extraShort}
+              onChange={(e) => setExtraShort(e.target.checked)}
+              disabled={submitting}
+            />
+            <span>4-character code (guessable — public links only)</span>
+          </label>
+        )}
+        {extraShort && !slug.trim() && (
+          <div role="note" className="rcpt-notice-box">
+            4-character links are guessable. Do not use them for private pages.
+          </div>
+        )}
         {domains && (
           <details className="rcpt-form">
             <summary>Choose the link name</summary>
@@ -313,7 +332,10 @@ function CreateLinkPage() {
         </div>
       )}
 
-      {result && (
+      {result && (() => {
+        const displayShort = formatDisplayUrl(result.short_url);
+        const lengthInfo = describeLengthComparison(result.target_url, result.short_url);
+        return (
         <section
           key={result.code}
           aria-label="Created short link"
@@ -323,7 +345,7 @@ function CreateLinkPage() {
             <div className="rcpt-meta">Short link</div>
             <div className="rcpt-actions">
               <a href={result.short_url} rel="noreferrer" className="rcpt-mono" style={{ wordBreak: "break-all", fontWeight: 700 }}>
-                {result.short_url}
+                {displayShort}
               </a>
               <button type="button" className="rcpt-btn" onClick={() => copyText(result.short_url, "url")}>
                 {copiedField === "url" ? "Copied" : "Copy link"}
@@ -335,6 +357,9 @@ function CreateLinkPage() {
                 Manage link
               </a>
             </div>
+            <p className="rcpt-meta" style={{ marginTop: "0.4rem" }}>
+              {lengthInfo.summary}
+            </p>
           </div>
 
           <hr className="rcpt-divider" />
@@ -363,7 +388,8 @@ function CreateLinkPage() {
             </div>
           )}
         </section>
-      )}
+        );
+      })()}
 
       <footer className="rcpt-footer">
         Snapshots record what our server saw at a given time.{" "}

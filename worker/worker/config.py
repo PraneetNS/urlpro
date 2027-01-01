@@ -27,13 +27,14 @@ class WorkerSettings(BaseSettings):
     app_env: str = "development"
     database_url: str = "postgresql+psycopg://receipts:receipts@localhost:5432/receipts"
     worker_poll_interval_seconds: float = 5.0
+    worker_idle_sleep_seconds: float = 300.0
     worker_stale_lock_seconds: int = 300
     worker_max_attempts: int = 5
     worker_base_backoff_seconds: int = 30
     bot_contact_url: str = ""
     alert_webhook_url: str = ""
     base_url: str = "http://localhost:8000"
-    click_event_retention_days: int = 90
+    click_event_retention_days: int = 30
     # "name=https://..." pairs separated by spaces. Empty turns threat feeds off.
     threat_feeds: str = ""
     threat_feed_interval_minutes: int = 60

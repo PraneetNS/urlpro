@@ -1,4 +1,9 @@
-# Keep at most 50 MB of logs per container.
+# Production Docker Compose for ShortTrace using Neon (Singapore) PostgreSQL.
+# No local Postgres container is started here:
+#   - DATABASE_URL        = Neon pooled connection (PgBouncer transaction mode) for api/workers
+#   - DIRECT_DATABASE_URL = Neon direct connection for migrations and backups
+# For CI / local production-like tests without Neon, combine with docker-compose.prod.ci.yml.
+
 x-logging: &logging
   driver: json-file
   options:
@@ -14,7 +19,7 @@ services:
       - "80:80"
       - "443:443"
     environment:
-      SITE_DOMAIN: ${SITE_DOMAIN:?SITE_DOMAIN must be set (e.g. rcpt.example.com)}
+      SITE_DOMAIN: ${SITE_DOMAIN:?SITE_DOMAIN must be set (e.g. st.example.com)}
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
@@ -27,44 +32,19 @@ services:
     networks:
       - internal
 
-  db:
-    image: pgvector/pgvector:pg17
-    restart: unless-stopped
-    logging: *logging
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
-      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set}
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-    networks:
-      - internal
-
-  # Writes checked backups to ./backups on a schedule. Same image as the database, so the
-  # tools always match its version.
+  # Writes checked backups from the direct Neon connection to ./backups on a schedule.
   backup:
     image: pgvector/pgvector:pg17
     restart: unless-stopped
     logging: *logging
     command: ["bash", "/scripts/backup.sh", "loop"]
     environment:
-      PGHOST: db
-      PGUSER: ${POSTGRES_USER}
-      PGPASSWORD: ${POSTGRES_PASSWORD}
-      PGDATABASE: ${POSTGRES_DB}
+      DIRECT_DATABASE_URL: ${DIRECT_DATABASE_URL:?DIRECT_DATABASE_URL must be set (direct Neon connection)}
       BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
       BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
     volumes:
       - ./deploy/backup:/scripts:ro
       - ./backups:/backups
-    depends_on:
-      db:
-        condition: service_healthy
     networks:
       - internal
 
@@ -84,8 +64,7 @@ services:
     networks:
       - internal
 
-  # Holds short-lived redirects and the click stream. "noeviction" keeps clicks from being
-  # dropped silently; the API carries on without Redis if it is full or down.
+  # Holds short-lived redirects, worker wake signals, and the click stream.
   redis:
     image: redis:8-alpine
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
@@ -101,16 +80,15 @@ services:
     networks:
       - internal
 
+  # Migrations always run over the direct (non-pooled) Neon connection.
   migrate:
     build:
       context: .
       dockerfile: api/Dockerfile
     command: ["uv", "run", "--frozen", "--no-dev", "alembic", "upgrade", "head"]
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
-    depends_on:
-      db:
-        condition: service_healthy
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set (pooled Neon connection)}
+      DIRECT_DATABASE_URL: ${DIRECT_DATABASE_URL:?DIRECT_DATABASE_URL must be set (direct Neon connection)}
     restart: "no"
     logging: *logging
     networks:
@@ -147,7 +125,8 @@ services:
       EDGE_CACHE_SECONDS: ${EDGE_CACHE_SECONDS:-0}
       EDGE_PURGE_URL: ${EDGE_PURGE_URL:-}
       EDGE_PURGE_TOKEN: ${EDGE_PURGE_TOKEN:-}
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set (pooled Neon connection)}
+      DIRECT_DATABASE_URL: ${DIRECT_DATABASE_URL:?DIRECT_DATABASE_URL must be set (direct Neon connection)}
       BASE_URL: ${BASE_URL:-https://${SITE_DOMAIN}}
       WEB_BASE_URL: ${WEB_BASE_URL:-https://${SITE_DOMAIN}}
       CORS_ORIGINS: ${CORS_ORIGINS:-https://${SITE_DOMAIN}}
@@ -159,6 +138,8 @@ services:
       RATE_LIMIT_REPORT_WINDOW_SECONDS: ${RATE_LIMIT_REPORT_WINDOW_SECONDS:-60}
       RATE_LIMIT_ADMIN_REQUESTS: ${RATE_LIMIT_ADMIN_REQUESTS:-10}
       RATE_LIMIT_ADMIN_WINDOW_SECONDS: ${RATE_LIMIT_ADMIN_WINDOW_SECONDS:-60}
+      RATE_LIMIT_NOT_FOUND_REQUESTS: ${RATE_LIMIT_NOT_FOUND_REQUESTS:-30}
+      RATE_LIMIT_NOT_FOUND_WINDOW_SECONDS: ${RATE_LIMIT_NOT_FOUND_WINDOW_SECONDS:-60}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       ADMIN_TOKEN: ${ADMIN_TOKEN:?ADMIN_TOKEN must be set}
       SMTP_HOST: ${SMTP_HOST:-}
@@ -174,8 +155,6 @@ services:
     volumes:
       - ./geoip:/geoip:ro
     depends_on:
-      db:
-        condition: service_healthy
       migrate:
         condition: service_completed_successfully
     healthcheck:
@@ -199,20 +178,19 @@ services:
       EDGE_CACHE_SECONDS: ${EDGE_CACHE_SECONDS:-0}
       EDGE_PURGE_URL: ${EDGE_PURGE_URL:-}
       EDGE_PURGE_TOKEN: ${EDGE_PURGE_TOKEN:-}
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set (pooled Neon connection)}
       BACKUP_DIR: /backups
       BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
       BACKUP_OFFSITE_REMOTE: ${BACKUP_OFFSITE_REMOTE:-}
       THREAT_FEEDS: ${THREAT_FEEDS:-}
       THREAT_FEED_INTERVAL_MINUTES: ${THREAT_FEED_INTERVAL_MINUTES:-60}
-      WORKER_POLL_INTERVAL_SECONDS: ${WORKER_POLL_INTERVAL_SECONDS:-5}
+      WORKER_IDLE_SLEEP_SECONDS: ${WORKER_IDLE_SLEEP_SECONDS:-300}
+      CLICK_EVENT_RETENTION_DAYS: ${CLICK_EVENT_RETENTION_DAYS:-30}
       BOT_CONTACT_URL: ${BOT_CONTACT_URL:?BOT_CONTACT_URL must be set}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
     volumes:
       - ./backups:/backups:ro
     depends_on:
-      db:
-        condition: service_healthy
       migrate:
         condition: service_completed_successfully
     networks:
@@ -228,13 +206,12 @@ services:
     environment:
       APP_ENV: production
       REDIS_URL: redis://redis:6379/0
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set (pooled Neon connection)}
+      CLICK_EVENT_RETENTION_DAYS: ${CLICK_EVENT_RETENTION_DAYS:-30}
       BOT_CONTACT_URL: ${BOT_CONTACT_URL:?BOT_CONTACT_URL must be set}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
     depends_on:
       redis:
-        condition: service_healthy
-      db:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
@@ -250,12 +227,12 @@ services:
     command: ["uv", "run", "--frozen", "--no-dev", "python", "-m", "worker.webhooks"]
     environment:
       APP_ENV: production
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set (pooled Neon connection)}
+      WORKER_IDLE_SLEEP_SECONDS: ${WORKER_IDLE_SLEEP_SECONDS:-300}
       BOT_CONTACT_URL: ${BOT_CONTACT_URL:?BOT_CONTACT_URL must be set}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
     depends_on:
-      db:
-        condition: service_healthy
       migrate:
         condition: service_completed_successfully
     networks:
@@ -281,7 +258,6 @@ networks:
     driver: bridge
 
 volumes:
-  postgres_data:
   caddy_data:
   caddy_config:
   redis_data:

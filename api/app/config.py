@@ -32,6 +32,7 @@ class Settings(BaseSettings):
 
     app_env: str = "development"
     database_url: str = "postgresql+psycopg://receipts:receipts@localhost:5432/receipts"
+    direct_database_url: str = ""
     base_url: str = "http://localhost:8000"
     web_base_url: str = "http://localhost:5173"
     cors_origins: str = "http://localhost:5173"
@@ -43,6 +44,8 @@ class Settings(BaseSettings):
     rate_limit_report_window_seconds: int = 60
     rate_limit_admin_requests: int = 10
     rate_limit_admin_window_seconds: int = 60
+    rate_limit_not_found_requests: int = 30
+    rate_limit_not_found_window_seconds: int = 60
     trusted_proxies: str = ""
     geoip_db_path: str = ""
     # Any SMTP provider. Without a host, password reset is turned off.

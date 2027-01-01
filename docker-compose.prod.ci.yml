@@ -1,0 +1,77 @@
+# CI-only override for docker-compose.prod.yml so CI tests against an isolated local
+# Postgres + PgBouncer (transaction pooler) and NEVER touches Neon.
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-receipts_prod}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-prod-ci-strong-db-password-9876}
+      POSTGRES_DB: ${POSTGRES_DB:-receipts_prod}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-receipts_prod} -d ${POSTGRES_DB:-receipts_prod}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - internal
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.23.1-p0
+    restart: unless-stopped
+    environment:
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_USER: ${POSTGRES_USER:-receipts_prod}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-prod-ci-strong-db-password-9876}
+      DB_NAME: ${POSTGRES_DB:-receipts_prod}
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "200"
+      DEFAULT_POOL_SIZE: "25"
+      AUTH_TYPE: scram-sha-256
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal
+
+  migrate:
+    depends_on:
+      db:
+        condition: service_healthy
+
+  backup:
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    depends_on:
+      pgbouncer:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    depends_on:
+      pgbouncer:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+
+  analytics:
+    depends_on:
+      pgbouncer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  webhooks:
+    depends_on:
+      pgbouncer:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully

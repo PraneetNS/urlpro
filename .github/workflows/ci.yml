@@ -226,15 +226,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify production Compose refuses missing secrets
+      - name: Verify production Compose has no Postgres container and refuses missing secrets
         run: |
+          if grep -qE '^  db:' docker-compose.prod.yml; then
+            echo "ERROR: docker-compose.prod.yml must not run a local Postgres container (uses Neon)."
+            exit 1
+          fi
           if docker compose -f docker-compose.prod.yml config >/dev/null 2>&1; then
             echo "ERROR: docker-compose.prod.yml accepted empty secrets!"
             exit 1
           fi
-          echo "Confirmed: docker-compose.prod.yml refuses to start without required secrets."
-      - name: Start production Compose stack on single origin (2 API + 2 Worker replicas, ports 80 & 443 only)
+          echo "Confirmed: docker-compose.prod.yml uses external Neon URLs and refuses empty secrets."
+      - name: Start production Compose stack with CI Postgres + PgBouncer pooler (2 API + 2 Worker replicas, ports 80 & 443 only)
         env:
+          COMPOSE_FILE: docker-compose.prod.yml:docker-compose.prod.ci.yml
           SITE_DOMAIN: ":80"
           BASE_URL: http://127.0.0.1
           WEB_BASE_URL: http://127.0.0.1
@@ -243,12 +248,14 @@ jobs:
           POSTGRES_USER: receipts_prod
           POSTGRES_PASSWORD: prod-ci-strong-db-password-9876
           POSTGRES_DB: receipts_prod
+          DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@pgbouncer:5432/receipts_prod
+          DIRECT_DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@db:5432/receipts_prod
           ADMIN_TOKEN: prod-ci-strong-admin-token-987654
           REMOVAL_CONTACT_EMAIL: abuse@example.com
           BOT_CONTACT_URL: https://example.com/privacy
           API_WORKERS: "2"
         run: |
-          docker compose -f docker-compose.prod.yml up --build -d --scale api=2 --scale worker=2
+          docker compose up --build -d --scale api=2 --scale worker=2
           for i in $(seq 1 40); do
             if curl -fsS http://127.0.0.1:80/ready > /tmp/prod_ready.json 2>/dev/null; then
               break
@@ -257,17 +264,77 @@ jobs:
           done
           cat /tmp/prod_ready.json
           grep -q '"status":"ready"' /tmp/prod_ready.json
-          api_count=$(docker compose -f docker-compose.prod.yml ps -q api | wc -l)
-          worker_count=$(docker compose -f docker-compose.prod.yml ps -q worker | wc -l)
+          api_count=$(docker compose ps -q api | wc -l)
+          worker_count=$(docker compose ps -q worker | wc -l)
           echo "Running replicas: api=${api_count}, worker=${worker_count}"
           test "${api_count}" -eq 2
           test "${worker_count}" -eq 2
+      - name: Test job locking and prepared statements through PgBouncer transaction pooler
+        env:
+          COMPOSE_FILE: docker-compose.prod.yml:docker-compose.prod.ci.yml
+          SITE_DOMAIN: ":80"
+          DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@pgbouncer:5432/receipts_prod
+          DIRECT_DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@db:5432/receipts_prod
+          ADMIN_TOKEN: prod-ci-strong-admin-token-987654
+          REMOVAL_CONTACT_EMAIL: abuse@example.com
+          BOT_CONTACT_URL: https://example.com/privacy
+        run: |
+          docker compose exec -T worker uv run --frozen --no-dev python - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          import os
+          from sqlalchemy import text
+          from worker.db import create_worker_engine
+          from worker.queue import claim_next_job
+
+          engine = create_worker_engine(os.environ["DATABASE_URL"])
+
+          # 1) Repeated parameterized queries through PgBouncer transaction mode (prepared statements disabled)
+          def repeat_query(idx: int) -> int:
+              total = 0
+              for n in range(15):
+                  with engine.connect() as conn:
+                      total += int(conn.execute(text("SELECT :a + :b"), {"a": idx, "b": n}).scalar_one())
+              return total
+
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              assert len(list(pool.map(repeat_query, range(4)))) == 4
+
+          # 2) Concurrent FOR UPDATE SKIP LOCKED job claiming through PgBouncer transaction pooler
+          with engine.begin() as conn:
+              conn.execute(text("TRUNCATE TABLE jobs, links RESTART IDENTITY CASCADE"))
+              for i in range(10):
+                  lid = conn.execute(
+                      text("INSERT INTO links (code, target_url, status, owner_token_hash) VALUES (:c, :u, 'active', 'h') RETURNING id"),
+                      {"c": f"pl{i:03d}", "u": f"https://pooler.example/{i}"},
+                  ).scalar_one()
+                  conn.execute(
+                      text("INSERT INTO jobs (type, link_id, status, run_at, attempts) VALUES ('initial_snapshot', :lid, 'pending', now() - interval '1 minute', 0)"),
+                      {"lid": lid},
+                  )
+
+          def claim_all(_idx: int) -> list[int]:
+              out = []
+              while True:
+                  j = claim_next_job(engine)
+                  if j is None:
+                      break
+                  out.append(j.id)
+              return out
+
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              claimed = [jid for sub in pool.map(claim_all, range(4)) for jid in sub]
+
+          assert len(claimed) == 10 and len(set(claimed)) == 10, f"Bad claims: {claimed}"
+          with engine.begin() as conn:
+              conn.execute(text("TRUNCATE TABLE jobs, links RESTART IDENTITY CASCADE"))
+          print("Verified: prepared statements and FOR UPDATE SKIP LOCKED work cleanly through PgBouncer transaction pooler.")
+          PY
       - name: Verify published Docker ports are ONLY 80 and 443 (external port scan)
         env:
+          COMPOSE_FILE: docker-compose.prod.yml:docker-compose.prod.ci.yml
           SITE_DOMAIN: ":80"
-          POSTGRES_USER: receipts_prod
-          POSTGRES_PASSWORD: prod-ci-strong-db-password-9876
-          POSTGRES_DB: receipts_prod
+          DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@pgbouncer:5432/receipts_prod
+          DIRECT_DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@db:5432/receipts_prod
           ADMIN_TOKEN: prod-ci-strong-admin-token-987654
           REMOVAL_CONTACT_EMAIL: abuse@example.com
           BOT_CONTACT_URL: https://example.com/privacy
@@ -276,7 +343,7 @@ jobs:
           import json, socket, subprocess
 
           out = subprocess.check_output(
-              ["docker", "compose", "-f", "docker-compose.prod.yml", "ps", "--format", "json"],
+              ["docker", "compose", "ps", "--format", "json"],
               text=True,
           )
           published = set()
@@ -288,10 +355,9 @@ jobs:
                   port = pub.get("PublishedPort")
                   if port:
                       published.add(int(port))
-          print("Published host ports from docker-compose.prod.yml:", sorted(published))
+          print("Published host ports:", sorted(published))
           assert published == {80, 443}, f"Expected only {{80, 443}}, got {published}"
 
-          # Verify internal ports (5432, 8000, 5173) are NOT reachable on localhost
           for closed_port in (5432, 8000, 5173):
               with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                   s.settimeout(0.5)
@@ -320,12 +386,15 @@ jobs:
             echo "ERROR: TLS succeeded for an unverified domain"
             exit 1
           fi
-      - name: Test PostgreSQL backup and restore
+      - name: Test PostgreSQL backup and restore (via DIRECT_DATABASE_URL)
         env:
+          COMPOSE_FILE: docker-compose.prod.yml:docker-compose.prod.ci.yml
           SITE_DOMAIN: ":80"
           POSTGRES_USER: receipts_prod
           POSTGRES_PASSWORD: prod-ci-strong-db-password-9876
           POSTGRES_DB: receipts_prod
+          DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@pgbouncer:5432/receipts_prod
+          DIRECT_DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@db:5432/receipts_prod
           ADMIN_TOKEN: prod-ci-strong-admin-token-987654
           REMOVAL_CONTACT_EMAIL: abuse@example.com
           BOT_CONTACT_URL: https://example.com/privacy
@@ -338,12 +407,12 @@ jobs:
 
           # The schedule makes its first backup by itself.
           for i in $(seq 30); do
-            docker compose -f docker-compose.prod.yml exec -T backup \
+            docker compose exec -T backup \
               sh -c 'ls /backups/receipts_*.dump' && break
             sleep 2
           done
-          docker compose -f docker-compose.prod.yml exec -T backup sh -c 'ls /backups/receipts_*.dump'
-          docker compose -f docker-compose.prod.yml exec -T worker test -r /backups
+          docker compose exec -T backup sh -c 'ls /backups/receipts_*.dump'
+          docker compose exec -T worker test -r /backups
 
           BACKUP_ENCRYPTION_KEY="ci-backup-aes256-key-987654321"
           export BACKUP_ENCRYPTION_KEY
@@ -352,29 +421,29 @@ jobs:
           test "${backup_file##*.}" = "enc"
 
           # Pause workers during destructive truncate/restore test, then resume.
-          docker compose -f docker-compose.prod.yml stop worker
-          docker compose -f docker-compose.prod.yml exec -T db \
+          docker compose stop worker
+          docker compose exec -T db \
             psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c "TRUNCATE TABLE links CASCADE;"
           gone=$(curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:80/${code}")
           echo "Status after truncate (expected 404): ${gone}"
           test "${gone}" = "404"
 
           # A table added after the backup must not get in the way of a restore.
-          docker compose -f docker-compose.prod.yml exec -T db \
+          docker compose exec -T db \
             psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
             "CREATE TABLE later (link_id bigint REFERENCES links(id));"
           ./scripts/restore_db.sh --check "${backup_file}"
           ./scripts/restore_db.sh --yes "${backup_file}"
-          docker compose -f docker-compose.prod.yml start worker
+          docker compose start worker
           restored=$(curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:80/${code}")
           echo "Status after encrypted restore (expected 302): ${restored}"
           test "${restored}" = "302"
-      - name: Load test redirects at 100 requests per second
+      - name: Benchmark cached vs uncached redirects and load test at 100 RPS
         env:
+          COMPOSE_FILE: docker-compose.prod.yml:docker-compose.prod.ci.yml
           SITE_DOMAIN: ":80"
-          POSTGRES_USER: receipts_prod
-          POSTGRES_PASSWORD: prod-ci-strong-db-password-9876
-          POSTGRES_DB: receipts_prod
+          DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@pgbouncer:5432/receipts_prod
+          DIRECT_DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@db:5432/receipts_prod
           ADMIN_TOKEN: prod-ci-strong-admin-token-987654
           REMOVAL_CONTACT_EMAIL: abuse@example.com
           BOT_CONTACT_URL: https://example.com/privacy
@@ -383,30 +452,32 @@ jobs:
             -H "Content-Type: application/json" \
             -d '{"url":"https://example.com/load-test-target"}')
           code=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["code"])' "${create_resp}")
+          # Warm Redis cache, then benchmark cached redirects
+          curl -sS -o /dev/null "http://127.0.0.1:80/${code}"
+          python3 scripts/bench_neon_redirects.py "http://127.0.0.1:80/${code}" --requests 100 --label cached-redis
+
           python3 scripts/load_test_redirects.py "http://127.0.0.1:80/${code}" --rps 100 --duration 10
           token=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["owner_token"])' "${create_resp}")
           stats="http://127.0.0.1:80/api/links/${code}/stats"
           for i in $(seq 1 15); do
             total=$(curl -fsS -H "X-Owner-Token: ${token}" "${stats}" \
               | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["human"]+d["crawler"])')
-            [ "${total}" = "1000" ] && break
+            [ "${total}" = "1101" ] && break
             sleep 1
           done
-          echo "Counted visits (expected 1000): ${total}"
-          docker compose -f docker-compose.prod.yml exec -T api test -d /geoip
-          test "${total}" = "1000"
+          echo "Counted visits (expected 1101): ${total}"
+          docker compose exec -T api test -d /geoip
+          test "${total}" = "1101"
 
-          docker compose -f docker-compose.prod.yml stop redis
-          down=$(curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:80/${code}")
-          echo "Redirect with Redis stopped (expected 302): ${down}"
-          test "${down}" = "302"
-          docker compose -f docker-compose.prod.yml start redis
+          docker compose stop redis
+          python3 scripts/bench_neon_redirects.py "http://127.0.0.1:80/${code}" --requests 100 --label uncached-pgbouncer
+          docker compose start redis
       - name: Restart one API replica during 100 RPS load test and report errors
         env:
+          COMPOSE_FILE: docker-compose.prod.yml:docker-compose.prod.ci.yml
           SITE_DOMAIN: ":80"
-          POSTGRES_USER: receipts_prod
-          POSTGRES_PASSWORD: prod-ci-strong-db-password-9876
-          POSTGRES_DB: receipts_prod
+          DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@pgbouncer:5432/receipts_prod
+          DIRECT_DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@db:5432/receipts_prod
           ADMIN_TOKEN: prod-ci-strong-admin-token-987654
           REMOVAL_CONTACT_EMAIL: abuse@example.com
           BOT_CONTACT_URL: https://example.com/privacy
@@ -415,7 +486,7 @@ jobs:
             -H "Content-Type: application/json" \
             -d '{"url":"https://example.com/replica-failover-target"}')
           code=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["code"])' "${create_resp}")
-          api_one=$(docker compose -f docker-compose.prod.yml ps -q api | head -n 1)
+          api_one=$(docker compose ps -q api | head -n 1)
           echo "Starting 100 RPS failover load test while restarting API replica ${api_one}..."
           python3 scripts/load_test_redirects.py "http://127.0.0.1:80/${code}" --rps 100 --duration 12 --allow-errors &
           load_pid=$!
@@ -431,15 +502,23 @@ jobs:
           test "$(echo "${codes}" | grep -c 429)" = "30"
       - name: Dump prod compose logs on failure
         if: failure()
-        run: |
-          SITE_DOMAIN=":80" POSTGRES_USER=receipts_prod POSTGRES_PASSWORD=prod-ci-strong-db-password-9876 \
-          POSTGRES_DB=receipts_prod ADMIN_TOKEN=prod-ci-strong-admin-token-987654 \
-          REMOVAL_CONTACT_EMAIL=abuse@example.com BOT_CONTACT_URL=https://example.com/privacy \
-          docker compose -f docker-compose.prod.yml logs --no-color
+        env:
+          COMPOSE_FILE: docker-compose.prod.yml:docker-compose.prod.ci.yml
+          SITE_DOMAIN: ":80"
+          DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@pgbouncer:5432/receipts_prod
+          DIRECT_DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@db:5432/receipts_prod
+          ADMIN_TOKEN: prod-ci-strong-admin-token-987654
+          REMOVAL_CONTACT_EMAIL: abuse@example.com
+          BOT_CONTACT_URL: https://example.com/privacy
+        run: docker compose logs --no-color
       - name: Tear down production stack
         if: always()
-        run: |
-          SITE_DOMAIN=":80" POSTGRES_USER=receipts_prod POSTGRES_PASSWORD=prod-ci-strong-db-password-9876 \
-          POSTGRES_DB=receipts_prod ADMIN_TOKEN=prod-ci-strong-admin-token-987654 \
-          REMOVAL_CONTACT_EMAIL=abuse@example.com BOT_CONTACT_URL=https://example.com/privacy \
-          docker compose -f docker-compose.prod.yml down -v
+        env:
+          COMPOSE_FILE: docker-compose.prod.yml:docker-compose.prod.ci.yml
+          SITE_DOMAIN: ":80"
+          DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@pgbouncer:5432/receipts_prod
+          DIRECT_DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@db:5432/receipts_prod
+          ADMIN_TOKEN: prod-ci-strong-admin-token-987654
+          REMOVAL_CONTACT_EMAIL: abuse@example.com
+          BOT_CONTACT_URL: https://example.com/privacy
+        run: docker compose down -v

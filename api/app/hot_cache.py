@@ -132,6 +132,16 @@ class HotCache:
         except redis.RedisError as exc:
             self._mark_down(exc)
 
+    def wake_worker(self) -> None:
+        """Signal a sleeping background worker via Redis without waking Postgres."""
+        if self._redis is None or time.monotonic() < self._down_until:
+            return
+        try:
+            self._redis.rpush("receipts:jobs:wake", "1")
+            self._redis.ltrim("receipts:jobs:wake", -16, -1)
+        except redis.RedisError as exc:
+            self._mark_down(exc)
+
     def _purge_redis(self, code: str) -> None:
         pipe = self._redis.pipeline(transaction=True)
         pipe.incr(_generation_key(code))

@@ -5,7 +5,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 import segno
@@ -127,6 +127,7 @@ class CreateLinkRequest(BaseModel):
     url: str
     slug: str | None = None
     domain: str | None = None
+    short_code_length: Literal[4, 5] | None = None
 
 
 class CreateLinkResponse(BaseModel):
@@ -584,6 +585,7 @@ def create_app(
             code_generator=code_generator,
             slug=payload.slug,
             domain=payload.domain,
+            short_code_length=payload.short_code_length,
         )
         response = CreateLinkResponse(
             code=new.link.code,
@@ -599,6 +601,8 @@ def create_app(
                 update={"owner_token": None, "replayed": True}
             ).model_dump(mode="json")
         db.commit()
+        if new.link.snapshot_skip_reason is None:
+            cache.wake_worker()
         return response
 
     @app.get("/api/links/{code}/card.png", tags=["links"])
@@ -1158,6 +1162,20 @@ def create_app(
         db.commit()
         return {"id": report.id, "resolved": True}
 
+    def _load_redirect_link(db: Session, code: str, request: Request) -> Link:
+        try:
+            return load_link_or_404(db, code, request.state.link_host)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_404_NOT_FOUND:
+                limit = client_limit(
+                    request,
+                    "not_found_ip",
+                    cfg.rate_limit_not_found_requests,
+                    cfg.rate_limit_not_found_window_seconds,
+                )
+                refuse_over_limit(db, limit, "Too many missing link requests. Try again later.")
+            raise
+
     @app.get("/{code}", tags=["redirects"])
     def redirect_link(
         code: str,
@@ -1185,7 +1203,7 @@ def create_app(
                 destination_id=entry.link_id,
             )
 
-        link = load_link_or_404(db, code, request.state.link_host)
+        link = _load_redirect_link(db, code, request)
         theme = read_theme_cookie(request)
         refused = refuse_visit(link, theme=theme)
         if refused is not None:
@@ -1261,7 +1279,7 @@ def create_app(
         secret: Annotated[str, Depends(read_gate_secret)],
         db: Annotated[Session, Depends(get_db)],
     ) -> Response:
-        link = load_link_or_404(db, code, request.state.link_host)
+        link = _load_redirect_link(db, code, request)
         theme = read_theme_cookie(request)
         refused = refuse_visit(link, theme=theme)
         if refused is not None:

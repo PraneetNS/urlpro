@@ -13,7 +13,14 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.models import Domain, Job, Link, RiskCheck, User
-from app.security import generate_owner_token, hash_owner_token
+from app.security import (
+    CODE_LENGTH,
+    OPT_IN_SHORT_CODE_LENGTH,
+    TOKEN_URL_CODE_LENGTH,
+    generate_code,
+    generate_owner_token,
+    hash_owner_token,
+)
 from app.threats import find_threat, open_redirect_target
 from app.url_risk import assess_url_risk
 from app.validation import URLValidationError, detect_sensitive_url_reason, validate_target_url
@@ -27,17 +34,24 @@ RESERVED_CODES = frozenset(
         "admin",
         "api",
         "assets",
+        "card",
+        "check",
         "developer",
         "docs",
         "favicon",
+        "feed",
         "health",
+        "icon",
         "index",
         "internal",
         "login",
         "manage",
+        "manifest",
         "openapi",
+        "p",
         "pages",
         "privacy",
+        "ready",
         "redoc",
         "removal",
         "reset",
@@ -45,6 +59,9 @@ RESERVED_CODES = frozenset(
         "sitemap",
         "static",
         "stats",
+        "sw",
+        "terms",
+        "watch",
     }
 )
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,31}$")
@@ -145,6 +162,7 @@ def create_link(
     code_generator: Callable[[], str],
     slug: str | None = None,
     domain: str | None = None,
+    short_code_length: int | None = None,
 ) -> NewLink:
     """Create a link with its first risk check and snapshot job. The caller commits."""
     target_url = check_target(cfg, db, url)
@@ -160,8 +178,20 @@ def create_link(
     skip_reason = detect_sensitive_url_reason(target_url)
     risk = assess_url_risk(target_url)
     owner_token = generate_owner_token()
+    if skip_reason is not None:
+        target_length = TOKEN_URL_CODE_LENGTH
+    elif short_code_length == OPT_IN_SHORT_CODE_LENGTH:
+        target_length = OPT_IN_SHORT_CODE_LENGTH
+    else:
+        target_length = CODE_LENGTH
+
     for _ in range(1 if slug else MAX_CODE_GENERATION_ATTEMPTS):
-        code = slug or code_generator()
+        if slug:
+            code = slug
+        elif code_generator is generate_code:
+            code = generate_code(target_length)
+        else:
+            code = code_generator()
         if code.lower() in RESERVED_CODES:
             continue
         link = Link(
@@ -183,11 +213,13 @@ def create_link(
         if skip_reason is None:
             db.add(Job(type="initial_snapshot", link_id=link.id, status="pending", attempts=0))
         db.flush()
-        warnings = (
-            [f"{skip_reason} ShortTrace will not fetch or snapshot this link."]
-            if skip_reason
-            else []
-        )
+        warnings: list[str] = []
+        if skip_reason:
+            warnings.append(f"{skip_reason} ShortTrace will not fetch or snapshot this link.")
+        elif not slug and target_length == OPT_IN_SHORT_CODE_LENGTH:
+            warnings.append(
+                "4-character links are guessable. Do not use them for private pages."
+            )
         return NewLink(link, owner_token, warnings)
 
     if slug:

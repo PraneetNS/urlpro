@@ -10,26 +10,31 @@ _engine: Engine | None = None
 _session_factory: sessionmaker[Session] | None = None
 
 
+def build_engine(url: str) -> Engine:
+    """Create a SQLAlchemy engine compatible with Neon / PgBouncer transaction pooling."""
+    kwargs: dict[str, object] = {"pool_pre_ping": True}
+    if url.startswith("postgresql"):
+        kwargs.update(
+            {
+                "pool_size": 5,
+                "max_overflow": 5,
+                "pool_timeout": 10,
+                "pool_recycle": 300,
+                "connect_args": {
+                    "connect_timeout": 5,
+                    # Disable psycopg3 server-side prepared statements for PgBouncer / Neon
+                    # transaction pooling compatibility.
+                    "prepare_threshold": None,
+                },
+            }
+        )
+    return create_engine(url, **kwargs)
+
+
 def get_engine() -> Engine:
     global _engine
     if _engine is None:
-        settings = get_settings()
-        url = settings.database_url
-        kwargs: dict[str, object] = {"pool_pre_ping": True}
-        if url.startswith("postgresql"):
-            kwargs.update(
-                {
-                    "pool_size": 10,
-                    "max_overflow": 10,
-                    "pool_timeout": 10,
-                    "pool_recycle": 1800,
-                    "connect_args": {
-                        "connect_timeout": 5,
-                        "options": "-c statement_timeout=10000",
-                    },
-                }
-            )
-        _engine = create_engine(url, **kwargs)
+        _engine = build_engine(get_settings().database_url)
     return _engine
 
 
