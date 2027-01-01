@@ -2,7 +2,7 @@ import logging
 import os
 import signal
 import time
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from types import FrameType
 
 import redis
@@ -17,15 +17,15 @@ from worker.hot_cache import CachePurger
 from worker.logging_utils import configure_structured_logging
 from worker.monitor import check_queue_and_uptime_alerts
 from worker.queue import claim_next_job, next_job_wakeup_seconds, process_job, prune_snapshots
+from worker.schedule import next_batch_boundary
 from worker.threats import parse_feeds_setting, update_due_feeds
 
 configure_structured_logging("worker")
 logger = logging.getLogger("receipts.worker")
 
 BACKUP_CHECK_SECONDS = 3600
-QUEUE_ALERT_CHECK_SECONDS = 900
-SNAPSHOT_PRUNE_SECONDS = 3600
 WAKE_LIST_KEY = "receipts:jobs:wake"
+WEBHOOK_WAKE_KEY = "receipts:webhooks:wake"
 
 
 def check_database(engine: Engine) -> bool:
@@ -62,6 +62,16 @@ def _sleep_until_wake(
     return False
 
 
+def _nudge_webhooks(redis_client: redis.Redis | None) -> None:
+    if redis_client is None:
+        return
+    try:
+        redis_client.rpush(WEBHOOK_WAKE_KEY, "1")
+        redis_client.ltrim(WEBHOOK_WAKE_KEY, -16, -1)
+    except Exception:
+        pass
+
+
 def run_worker(
     settings: WorkerSettings | None = None,
     *,
@@ -82,10 +92,15 @@ def run_worker(
         else None
     )
     feeds = parse_feeds_setting(cfg.threat_feeds)
-    next_feed_check = 0.0
-    next_alert_check = 0.0
-    next_prune_check = 0.0
-    # Leaves a new server an hour to make its first backup.
+    boot_utc = datetime.now(UTC)
+    # Align all periodic maintenance (monitor, pruning, threat feeds) to the same 15m/60m
+    # UTC batch boundaries so they never wake the database between batches.
+    next_monitor_at = next_batch_boundary(boot_utc, interval_minutes=15)
+    next_prune_at = next_batch_boundary(boot_utc, interval_minutes=60)
+    next_feed_at = next_batch_boundary(
+        boot_utc, interval_minutes=max(15, cfg.threat_feed_interval_minutes)
+    )
+    # Leaves a new server an hour to make its first backup (local filesystem check only).
     next_backup_check = time.monotonic() + BACKUP_CHECK_SECONDS
     running = True
     iterations = 0
@@ -114,14 +129,9 @@ def run_worker(
                 if once:
                     break
 
+                now_utc = datetime.now(UTC)
                 now_mono = time.monotonic()
-                if now_mono >= next_alert_check:
-                    next_alert_check = now_mono + QUEUE_ALERT_CHECK_SECONDS
-                    check_queue_and_uptime_alerts(
-                        engine,
-                        alerts,
-                        stale_lock_seconds=cfg.worker_stale_lock_seconds,
-                    )
+
                 if cfg.backup_dir and now_mono >= next_backup_check:
                     next_backup_check = now_mono + BACKUP_CHECK_SECONDS
                     problem = find_backup_problem(
@@ -132,8 +142,20 @@ def run_worker(
                     if problem is not None:
                         logger.error("Backup problem: %s", problem)
                         alerts.notify("backup_problem", problem)
-                if feeds and now_mono >= next_feed_check:
-                    next_feed_check = now_mono + max(60, cfg.threat_feed_interval_minutes * 60)
+
+                # Run periodic DB maintenance ONLY when its synchronized batch boundary has passed
+                # (never on its own separate poll timer while idle).
+                if now_utc >= next_monitor_at:
+                    next_monitor_at = next_batch_boundary(now_utc, interval_minutes=15)
+                    check_queue_and_uptime_alerts(
+                        engine,
+                        alerts,
+                        stale_lock_seconds=cfg.worker_stale_lock_seconds,
+                    )
+                if feeds and now_utc >= next_feed_at:
+                    next_feed_at = next_batch_boundary(
+                        now_utc, interval_minutes=max(15, cfg.threat_feed_interval_minutes)
+                    )
                     blocked, errors = update_due_feeds(
                         engine,
                         feeds,
@@ -143,8 +165,8 @@ def run_worker(
                         purger.purge_link(engine, link_id)
                     if errors:
                         alerts.notify("threat_feed_failed", " ".join(errors))
-                if now_mono >= next_prune_check:
-                    next_prune_check = now_mono + SNAPSHOT_PRUNE_SECONDS
+                if now_utc >= next_prune_at:
+                    next_prune_at = next_batch_boundary(now_utc, interval_minutes=60)
                     pruned = prune_snapshots(engine)
                     if pruned:
                         logger.info("Pruned %s superseded snapshots.", pruned)
@@ -162,6 +184,7 @@ def run_worker(
                         base_backoff_seconds=cfg.worker_base_backoff_seconds,
                     )
                     purger.purge_link(engine, job.link_id)
+                    _nudge_webhooks(wake_redis)
                     logger.info(
                         "Processed job %s for link %s -> %s", job.id, job.link_id, outcome
                     )

@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
+import redis
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 
@@ -23,6 +24,7 @@ from worker.config import WorkerSettings, get_worker_settings
 from worker.db import create_worker_engine
 from worker.fetcher import FetchBlockedError, post_json
 from worker.logging_utils import configure_structured_logging
+from worker.schedule import align_to_batch_window, next_batch_boundary
 
 logger = logging.getLogger("receipts.worker.webhooks")
 
@@ -130,7 +132,7 @@ def deliver_next(
         status = "pending"
     retry_at = current
     if status == "pending":
-        retry_at = current + RETRY_DELAYS[row.attempts - 1]
+        retry_at = align_to_batch_window(current + RETRY_DELAYS[row.attempts - 1])
     with engine.begin() as conn:
         conn.execute(
             text(
@@ -153,10 +155,13 @@ def deliver_next(
     return status
 
 
+WEBHOOK_WAKE_KEY = "receipts:webhooks:wake"
+
+
 def next_delivery_wakeup_seconds(
     engine: Engine,
     *,
-    max_sleep_seconds: float = 300.0,
+    max_sleep_seconds: float = 3600.0,
     now: datetime | None = None,
 ) -> float:
     """Sleep until the next pending webhook delivery is due (bounded by max_sleep_seconds)."""
@@ -191,6 +196,11 @@ def run(settings: WorkerSettings | None = None) -> None:
     cfg.validate_production_config()
     alerts = AlertNotifier(cfg.alert_webhook_url, service="webhooks")
     engine = create_worker_engine(cfg.database_url)
+    wake_redis = (
+        redis.Redis.from_url(cfg.redis_url, socket_timeout=15, decode_responses=True)
+        if cfg.redis_url
+        else None
+    )
     running = True
 
     def _stop(_signum: int, _frame: object) -> None:
@@ -199,20 +209,35 @@ def run(settings: WorkerSettings | None = None) -> None:
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
-    next_prune = 0.0
+    # Align pruning to synchronized hourly UTC batch boundaries instead of polling independently.
+    next_prune_at = next_batch_boundary(datetime.now(UTC), interval_minutes=60)
     logger.info("Webhook sender started (idle sleep=%ss).", cfg.worker_idle_sleep_seconds)
     while running:
         try:
-            if time.monotonic() >= next_prune:
+            now_utc = datetime.now(UTC)
+            if now_utc >= next_prune_at:
                 prune_deliveries(engine)
-                next_prune = time.monotonic() + 3600
+                next_prune_at = next_batch_boundary(now_utc, interval_minutes=60)
             if deliver_next(engine) is None:
                 sleep_for = next_delivery_wakeup_seconds(
                     engine, max_sleep_seconds=cfg.worker_idle_sleep_seconds
                 )
                 deadline = time.monotonic() + sleep_for
-                while running and time.monotonic() < deadline:
-                    time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+                while running:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if wake_redis is not None:
+                        try:
+                            woke = wake_redis.blpop(
+                                WEBHOOK_WAKE_KEY, timeout=max(1, int(min(remaining, 10.0)))
+                            )
+                            if woke is not None:
+                                break
+                            continue
+                        except Exception:
+                            pass
+                    time.sleep(min(1.0, remaining))
         except Exception as exc:
             logger.exception("Webhook loop failed; will retry.")
             alerts.notify("webhook_loop_exception", f"Webhook loop error: {exc}")

@@ -158,7 +158,7 @@ services:
       migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/live')"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -184,7 +184,7 @@ services:
       BACKUP_OFFSITE_REMOTE: ${BACKUP_OFFSITE_REMOTE:-}
       THREAT_FEEDS: ${THREAT_FEEDS:-}
       THREAT_FEED_INTERVAL_MINUTES: ${THREAT_FEED_INTERVAL_MINUTES:-60}
-      WORKER_IDLE_SLEEP_SECONDS: ${WORKER_IDLE_SLEEP_SECONDS:-300}
+      WORKER_IDLE_SLEEP_SECONDS: ${WORKER_IDLE_SLEEP_SECONDS:-3600}
       CLICK_EVENT_RETENTION_DAYS: ${CLICK_EVENT_RETENTION_DAYS:-30}
       BOT_CONTACT_URL: ${BOT_CONTACT_URL:?BOT_CONTACT_URL must be set}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
@@ -229,7 +229,7 @@ services:
       APP_ENV: production
       REDIS_URL: redis://redis:6379/0
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set (pooled Neon connection)}
-      WORKER_IDLE_SLEEP_SECONDS: ${WORKER_IDLE_SLEEP_SECONDS:-300}
+      WORKER_IDLE_SLEEP_SECONDS: ${WORKER_IDLE_SLEEP_SECONDS:-3600}
       BOT_CONTACT_URL: ${BOT_CONTACT_URL:?BOT_CONTACT_URL must be set}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
     depends_on:

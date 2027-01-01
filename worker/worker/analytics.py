@@ -12,7 +12,7 @@ import logging
 import signal
 import time
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 import redis
 from sqlalchemy import text
@@ -22,6 +22,7 @@ from worker.alerts import AlertNotifier
 from worker.config import WorkerSettings, get_worker_settings
 from worker.db import create_worker_engine
 from worker.logging_utils import configure_structured_logging
+from worker.schedule import next_batch_boundary
 from worker.webhooks import queue_event
 
 logger = logging.getLogger("receipts.worker.analytics")
@@ -192,15 +193,20 @@ def run(settings: WorkerSettings | None = None) -> None:
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
-    next_prune = 0.0
+    # Align raw click pruning to synchronized hourly UTC batch boundaries (:00 UTC)
+    # so analytics never wakes Postgres independently while idle.
+    next_prune_at = next_batch_boundary(
+        datetime.now(UTC) + timedelta(minutes=5), interval_minutes=60
+    )
     logger.info("Analytics worker started.")
     while running:
         try:
             ensure_group(client)
             while running:
-                if time.monotonic() >= next_prune:
+                now_utc = datetime.now(UTC)
+                if now_utc >= next_prune_at:
                     prune_events(engine, cfg.click_event_retention_days)
-                    next_prune = time.monotonic() + PRUNE_EVERY_SECONDS
+                    next_prune_at = next_batch_boundary(now_utc, interval_minutes=60)
                 consume_once(engine, client)
         except Exception as exc:
             logger.exception("Analytics loop failed; will retry.")

@@ -44,6 +44,7 @@ RESERVED_CODES = frozenset(
         "icon",
         "index",
         "internal",
+        "live",
         "login",
         "manage",
         "manifest",

@@ -27,7 +27,13 @@ from worker.fetcher import (
 )
 from worker.risk import RiskAssessment, assess_risk
 from worker.robots import RobotsDecision, check_robots_txt
-from worker.schedule import CONFIRMATION_DELAY, compute_next_check_at, should_mark_dead
+from worker.schedule import (
+    CONFIRMATION_DELAY,
+    align_to_batch_window,
+    compute_confirmation_run_at,
+    compute_next_check_at,
+    should_mark_dead,
+)
 from worker.threats import ThreatBlockedError, block_link, check_fetched
 from worker.watch_alerts import dispatch_watcher_alerts
 from worker.webhooks import queue_event
@@ -60,7 +66,7 @@ def next_job_wakeup_seconds(
     *,
     stale_lock_seconds: int = DEFAULT_STALE_LOCK_SECONDS,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-    max_sleep_seconds: float = 300.0,
+    max_sleep_seconds: float = 3600.0,
     now: datetime | None = None,
 ) -> float:
     """Return how many seconds to sleep until the next job is due (bounded by max_sleep_seconds).
@@ -569,7 +575,7 @@ def _record_scheduled_failure(
             return "marked_dead"
 
         next_run = (
-            now + CONFIRMATION_DELAY
+            compute_confirmation_run_at(now)
             if retry_job_type == "confirm_change"
             else compute_next_check_at(created_at, now)
         )
@@ -945,7 +951,7 @@ def _process_recheck_job(
             conn,
             link_id=job.link_id,
             job_type="confirm_change",
-            run_at=now + CONFIRMATION_DELAY,
+            run_at=compute_confirmation_run_at(now),
         )
     return "change_pending_confirmation"
 
@@ -1007,7 +1013,7 @@ def _process_confirm_change_job(
                 conn,
                 link_id=job.link_id,
                 job_type="confirm_change",
-                run_at=earliest_confirm_at,
+                run_at=align_to_batch_window(earliest_confirm_at),
             )
         return "rescheduled_for_confirmation_window"
 
@@ -1029,7 +1035,7 @@ def _process_confirm_change_job(
                 conn,
                 link_id=job.link_id,
                 job_type="confirm_change",
-                run_at=now + CONFIRMATION_DELAY,
+                run_at=compute_confirmation_run_at(now),
             )
         return "robots_skipped_round"
 

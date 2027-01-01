@@ -498,6 +498,22 @@ def create_app(
         # Only wrong tokens use up the limit, so an admin can keep working.
         refund_attempt(db, [limit])
 
+    @app.get("/live", tags=["system"])
+    def live() -> JSONResponse:
+        """Liveness probe for Docker health checks and external uptime monitors.
+
+        Never touches the database so serverless databases (Neon) can auto-suspend while idle.
+        """
+        if getattr(app.state, "draining", False):
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "draining", "service": "api"},
+            )
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"status": "live", "service": "api"},
+        )
+
     @app.get("/health", tags=["system"])
     def health(db: Annotated[Session, Depends(get_db)]) -> JSONResponse:
         try:

@@ -22,10 +22,10 @@
     }
 
     # API & health routes
-    @api path /health /ready /api /api/*
+    @api path /live /health /ready /api /api/*
     handle @api {
         reverse_proxy api:8000 {
-            health_uri /ready
+            health_uri /live
             health_interval 2s
             health_timeout 1s
             lb_try_duration 3s
@@ -45,7 +45,7 @@
     # Short link redirects (/{code})
     handle {
         reverse_proxy api:8000 {
-            health_uri /ready
+            health_uri /live
             health_interval 2s
             health_timeout 1s
             lb_try_duration 3s

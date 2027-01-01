@@ -329,6 +329,35 @@ jobs:
               conn.execute(text("TRUNCATE TABLE jobs, links RESTART IDENTITY CASCADE"))
           print("Verified: prepared statements and FOR UPDATE SKIP LOCKED work cleanly through PgBouncer transaction pooler.")
           PY
+      - name: Verify idle stack opens zero new DB connections and runs zero queries while /live runs
+        env:
+          COMPOSE_FILE: docker-compose.prod.yml:docker-compose.prod.ci.yml
+          SITE_DOMAIN: ":80"
+          POSTGRES_USER: receipts_prod
+          POSTGRES_DB: receipts_prod
+          DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@pgbouncer:5432/receipts_prod
+          DIRECT_DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@db:5432/receipts_prod
+          ADMIN_TOKEN: prod-ci-strong-admin-token-987654
+          REMOVAL_CONTACT_EMAIL: abuse@example.com
+          BOT_CONTACT_URL: https://example.com/privacy
+        run: |
+          # Verify /live works and does not touch DB; wait a few seconds for startup queries to settle
+          curl -fsS http://127.0.0.1:80/live | grep -q '"status":"live"'
+          sleep 5
+          before=$(docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc \
+            "SELECT xact_commit + xact_rollback FROM pg_stat_database WHERE datname = current_database();")
+          echo "DB transactions before 30s idle window: ${before}"
+          # Hit /live 10 times during the 30s idle window (plus Caddy's 2s health_uri and Docker's 10s healthcheck)
+          for i in $(seq 1 10); do
+            curl -fsS http://127.0.0.1:80/live > /dev/null
+            sleep 3
+          done
+          after=$(docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc \
+            "SELECT xact_commit + xact_rollback FROM pg_stat_database WHERE datname = current_database();")
+          # Subtract the 1 transaction from our own `before` psql query
+          delta=$((after - before - 1))
+          echo "DB transactions after 30s idle window: ${after} (app delta=${delta})"
+          test "${delta}" -eq 0
       - name: Verify published Docker ports are ONLY 80 and 443 (external port scan)
         env:
           COMPOSE_FILE: docker-compose.prod.yml:docker-compose.prod.ci.yml
