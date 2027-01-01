@@ -3,7 +3,7 @@
 import html
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import func, select
@@ -15,7 +15,7 @@ from app.config import Settings
 from app.db import get_db
 from app.links import check_slug, link_url, load_link_or_404
 from app.models import BioPage, Link, User
-from app.receipt_theme import SHARED_RECEIPT_CSS
+from app.receipt_theme import SHARED_RECEIPT_CSS, html_open_tag, read_theme_cookie
 
 MAX_PAGES_PER_USER = 10
 MAX_ITEMS = 50
@@ -175,7 +175,7 @@ def register_bio_page_routes(app: FastAPI, cfg: Settings) -> None:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     @app.get("/p/{slug}", tags=["pages"])
-    def show_page(slug: str, db: DbSession) -> Response:
+    def show_page(slug: str, request: Request, db: DbSession) -> Response:
         page = db.execute(select(BioPage).where(BioPage.slug == slug)).scalar_one_or_none()
         if page is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Page not found.")
@@ -188,10 +188,20 @@ def register_bio_page_routes(app: FastAPI, cfg: Settings) -> None:
             for title, link in load_items(db, page)
             if link.status in ("active", "dead") and link.disabled_at is None
         ]
-        return HTMLResponse(render_page(cfg, page.title, page.bio, links), headers=_PAGE_HEADERS)
+        return HTMLResponse(
+            render_page(cfg, page.title, page.bio, links, theme=read_theme_cookie(request)),
+            headers=_PAGE_HEADERS,
+        )
 
 
-def render_page(cfg: Settings, title: str, bio: str, links: list[tuple[str, str]]) -> str:
+def render_page(
+    cfg: Settings,
+    title: str,
+    bio: str,
+    links: list[tuple[str, str]],
+    *,
+    theme: str | None = None,
+) -> str:
     """All text is escaped, and links only ever point at our own short links."""
     safe_title = html.escape(title, quote=True)
     safe_bio = html.escape(bio, quote=True).replace("\n", "<br />")
@@ -202,7 +212,7 @@ def render_page(cfg: Settings, title: str, bio: str, links: list[tuple[str, str]
     )
     report = html.escape(f"{cfg.web_base_url.rstrip('/')}/removal", quote=True)
     return f"""<!doctype html>
-<html lang="en">
+{html_open_tag(theme)}
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />

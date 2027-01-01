@@ -7,12 +7,12 @@ from collections.abc import Generator
 from datetime import UTC, datetime
 
 from fastapi.testclient import TestClient
+from shorttrace_fetch import FetchResult
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.alerts import AlertNotifier
-from app.check_url import HardenedFetchOutcome
 from app.config import Settings
 from app.db import get_db
 from app.mailer import Mailer
@@ -177,8 +177,11 @@ def test_atom_feed_and_email_watch_confirm_and_one_click_unsubscribe() -> None:
     unsub_match = re.search(r"/api/watch/unsubscribe\?token=([A-Za-z0-9_-]+)", body)
     assert confirm_match and unsub_match
 
-    # 3) Confirm email
-    c_resp = client.get(f"/api/watch/confirm?token={confirm_match.group(1)}")
+    # 3) Confirm email via POST (GET only renders confirmation button)
+    c_page = client.get(f"/api/watch/confirm?token={confirm_match.group(1)}")
+    assert c_page.status_code == 200
+    assert 'method="post"' in c_page.text.lower()
+    c_resp = client.post("/api/watch/confirm", data={"token": confirm_match.group(1)})
     assert c_resp.status_code == 200
     with sf() as db:
         w = db.execute(select(LinkWatcher)).scalar_one()
@@ -197,20 +200,22 @@ def test_atom_feed_and_email_watch_confirm_and_one_click_unsubscribe() -> None:
 def test_check_url_without_shortening_never_fetches_tokens_and_never_says_safe() -> None:
     fetch_calls: list[str] = []
 
-    def _fake_fetch(url: str) -> HardenedFetchOutcome:
+    def _fake_fetch(url: str) -> FetchResult:
         fetch_calls.append(url)
-        return HardenedFetchOutcome(
+        html_text = (
+            "<html><head><title>PayPal Sign in</title></head>"
+            '<body><form action="/steal"><input type="password"></form></body></html>'
+        )
+        return FetchResult(
             final_url=url,
             http_status=200,
             content_type="text/html",
-            text=(
-                "<html><head><title>PayPal Sign in</title></head>"
-                '<body><form action="/steal"><input type="password"></form></body></html>'
-            ),
+            text=html_text,
+            byte_length=len(html_text.encode("utf-8")),
             redirect_count=0,
         )
 
-    def _rdap_fail(_u: str) -> HardenedFetchOutcome:
+    def _rdap_fail(_u: str) -> FetchResult:
         raise ValueError("offline")
 
     client, sf, _ = _make_env(fetch_fn=_fake_fetch, rdap_fetch_fn=_rdap_fail)

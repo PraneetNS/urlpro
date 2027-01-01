@@ -13,6 +13,13 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel
+from shorttrace_fetch import (
+    TOTAL_DEADLINE_SECONDS,
+    FetchResult,
+    Resolver,
+    TransportFactory,
+    default_resolver,
+)
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -29,7 +36,7 @@ from app.accounts import (
 from app.alerts import AlertNotifier
 from app.analytics import QR_SOURCE, describe_click, wants_preview_card
 from app.bio_pages import register_bio_page_routes
-from app.check_url import HardenedFetchOutcome, mount_check_route
+from app.check_url import DEFAULT_MAX_CONCURRENT_CHECKS, mount_check_route
 from app.config import Settings, get_settings
 from app.db import check_db_connection, get_db
 from app.developer import (
@@ -82,6 +89,7 @@ from app.notice import (
 from app.pages import gate_page, message_page, preview_card
 from app.png_card import render_change_card_png
 from app.rate_limit import get_client_ip
+from app.receipt_theme import read_theme_cookie
 from app.routing import (
     VARIANT_COOKIE,
     VARIANT_COOKIE_AGE,
@@ -370,8 +378,13 @@ def create_app(
     hot_cache: HotCache | None = None,
     mailer: Mailer | None = None,
     txt_lookup: TxtLookup = lookup_txt,
-    check_fetch_fn: Callable[[str], HardenedFetchOutcome] | None = None,
-    check_rdap_fetch_fn: Callable[[str], HardenedFetchOutcome] | None = None,
+    check_fetch_fn: Callable[[str], FetchResult] | None = None,
+    check_rdap_fetch_fn: Callable[[str], FetchResult] | None = None,
+    check_resolver: Resolver = default_resolver,
+    check_transport_factory: TransportFactory | None = None,
+    check_deadline_seconds: float = TOTAL_DEADLINE_SECONDS,
+    check_max_concurrent: int = DEFAULT_MAX_CONCURRENT_CHECKS,
+    check_session_factory: Callable[[], Session] | None = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
     cfg.validate_production_config()
@@ -628,7 +641,15 @@ def create_app(
 
     mount_watch_routes(app, cfg, mail)
     mount_check_route(
-        app, cfg, fetch_fn=check_fetch_fn, rdap_fetch_fn=check_rdap_fetch_fn
+        app,
+        cfg,
+        fetch_fn=check_fetch_fn,
+        rdap_fetch_fn=check_rdap_fetch_fn,
+        resolver=check_resolver,
+        transport_factory=check_transport_factory,
+        deadline_seconds=check_deadline_seconds,
+        max_concurrent=check_max_concurrent,
+        session_factory=check_session_factory,
     )
 
     @app.get(
@@ -1165,11 +1186,17 @@ def create_app(
             )
 
         link = load_link_or_404(db, code, request.state.link_host)
-        refused = refuse_visit(link)
+        theme = read_theme_cookie(request)
+        refused = refuse_visit(link, theme=theme)
         if refused is not None:
             return refused
         if link.gate_type is not None:
-            return gate_page(code=link.code, gate_type=link.gate_type, query=qr_query(request))
+            return gate_page(
+                code=link.code,
+                gate_type=link.gate_type,
+                query=qr_query(request),
+                theme=theme,
+            )
         if wants_preview_card(request):
             risk = _load_latest_risk(db, link)
             if risk is None or risk.level != "high":
@@ -1213,6 +1240,7 @@ def create_app(
                     "Open this link in a browser to continue.",
                     status_code=status.HTTP_200_OK,
                     preview_url=preview_url(cfg, link),
+                    theme=theme,
                 ),
                 request,
                 link_id=link.id,
@@ -1221,7 +1249,7 @@ def create_app(
         route = route_visit(db, link, request)
         if not take_click(db, link):
             db.rollback()
-            return unavailable_page(link, "exhausted")
+            return unavailable_page(link, "exhausted", theme=theme)
         if link.max_clicks is not None:
             db.commit()
         return deliver(db, link, route, request, cached=cached)
@@ -1234,7 +1262,8 @@ def create_app(
         db: Annotated[Session, Depends(get_db)],
     ) -> Response:
         link = load_link_or_404(db, code, request.state.link_host)
-        refused = refuse_visit(link)
+        theme = read_theme_cookie(request)
+        refused = refuse_visit(link, theme=theme)
         if refused is not None:
             return refused
         if link.gate_type is None:
@@ -1250,6 +1279,7 @@ def create_app(
                 error="Too many attempts. Try again later.",
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 headers={"Retry-After": str(retry_after)},
+                theme=theme,
             )
         if not check_gate_secret(db, link, secret):
             db.rollback()
@@ -1259,6 +1289,7 @@ def create_app(
                 query=qr_query(request),
                 error="That did not match. Please try again.",
                 status_code=status.HTTP_403_FORBIDDEN,
+                theme=theme,
             )
         # The code and the click are used together: a full link does not burn a one-time code.
         route = route_visit(db, link, request)
@@ -1269,19 +1300,22 @@ def create_app(
             db.rollback()
         refund_attempt(db, limits)
         if not opened:
-            return unavailable_page(link, "exhausted")
+            return unavailable_page(link, "exhausted", theme=theme)
         return deliver(db, link, route, request, redirect_status=status.HTTP_303_SEE_OTHER)
 
-    def unavailable_page(link: Link, availability: str) -> Response:
+    def unavailable_page(
+        link: Link, availability: str, *, theme: str | None = None
+    ) -> Response:
         title, message, status_code = _UNAVAILABLE_PAGES[availability]
         return message_page(
             title,
             message,
             status_code=status_code,
             preview_url=preview_url(cfg, link),
+            theme=theme,
         )
 
-    def refuse_visit(link: Link) -> Response | None:
+    def refuse_visit(link: Link, *, theme: str | None = None) -> Response | None:
         """Blocked first, then not yet active or expired. Gate and click cap come later."""
         if link.status in {"deleted", "blocked"}:
             raise HTTPException(
@@ -1291,7 +1325,7 @@ def create_app(
         availability = link_availability(link, datetime.now(UTC))
         if availability in {"open", "exhausted"}:
             return None
-        return unavailable_page(link, availability)
+        return unavailable_page(link, availability, theme=theme)
 
     def route_visit(db: Session, link: Link, request: Request) -> Route:
         """Pick the destination before a click is used, so a blocked one costs nothing."""
@@ -1356,7 +1390,12 @@ def create_app(
         cached: Lookup | None = None,
     ) -> Response:
         response = answer(
-            db, link, route.destination, redirect_status=redirect_status, cached=cached
+            db,
+            link,
+            route.destination,
+            redirect_status=redirect_status,
+            cached=cached,
+            theme=read_theme_cookie(request),
         )
         count_click(response, request, link_id=link.id, destination_id=route.destination.id)
         if route.variant is not None:
@@ -1378,6 +1417,7 @@ def create_app(
         *,
         redirect_status: int | None,
         cached: Lookup | None,
+        theme: str | None = None,
     ) -> Response:
         """Answer an allowed visit: risk warning, then change notice, then the redirect."""
         # Priority 1: High-risk warning page takes priority over the change notice.
@@ -1390,6 +1430,7 @@ def create_app(
                 reasons=[str(r) for r in (latest_risk.reasons or [])],
                 checked_at=latest_risk.checked_at,
                 preview_url=preview_url(cfg, link),
+                theme=theme,
             )
             return HTMLResponse(
                 content=html_body,
@@ -1416,6 +1457,7 @@ def create_app(
                 title=latest_snap.title if latest_snap is not None else None,
                 changes=net_notice_changes,
                 preview_url=preview_url(cfg, link),
+                theme=theme,
             )
             return HTMLResponse(
                 content=html_body,

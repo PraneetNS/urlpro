@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from app.receipt_theme import SHARED_RECEIPT_CSS
+from app.receipt_theme import SHARED_RECEIPT_CSS, html_open_tag
 
 MAX_EXCERPT_CHARS = 200
 
@@ -184,6 +184,7 @@ def render_change_notice_html(
     title: str | None,
     changes: list[NoticeChangeItem],
     preview_url: str,
+    theme: str | None = None,
 ) -> str:
     safe_title = html.escape(title or target_url, quote=True)
     safe_target = html.escape(target_url, quote=True)
@@ -220,7 +221,7 @@ def render_change_notice_html(
 
     joined_cards = "\n".join(cards_html)
     return f"""<!doctype html>
-<html lang="en">
+{html_open_tag(theme)}
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -261,6 +262,7 @@ def render_risk_warning_html(
     reasons: list[str],
     checked_at: datetime | None,
     preview_url: str,
+    theme: str | None = None,
 ) -> str:
     safe_target = html.escape(target_url, quote=True)
     safe_preview = html.escape(preview_url, quote=True)
@@ -270,7 +272,7 @@ def render_risk_warning_html(
 
     reason_items = "\n".join(f"<li>{html.escape(reason, quote=True)}</li>" for reason in reasons)
     return f"""<!doctype html>
-<html lang="en">
+{html_open_tag(theme)}
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />

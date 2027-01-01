@@ -103,7 +103,8 @@ services:
 
   migrate:
     build:
-      context: ./api
+      context: .
+      dockerfile: api/Dockerfile
     command: ["uv", "run", "--frozen", "--no-dev", "alembic", "upgrade", "head"]
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
@@ -117,7 +118,8 @@ services:
 
   api:
     build:
-      context: ./api
+      context: .
+      dockerfile: api/Dockerfile
     restart: unless-stopped
     logging: *logging
     command:
@@ -186,7 +188,8 @@ services:
 
   worker:
     build:
-      context: ./worker
+      context: .
+      dockerfile: worker/Dockerfile
     restart: unless-stopped
     logging: *logging
     environment:
@@ -217,7 +220,8 @@ services:
 
   analytics:
     build:
-      context: ./worker
+      context: .
+      dockerfile: worker/Dockerfile
     restart: unless-stopped
     logging: *logging
     command: ["uv", "run", "--frozen", "--no-dev", "python", "-m", "worker.analytics"]
@@ -239,7 +243,8 @@ services:
 
   webhooks:
     build:
-      context: ./worker
+      context: .
+      dockerfile: worker/Dockerfile
     restart: unless-stopped
     logging: *logging
     command: ["uv", "run", "--frozen", "--no-dev", "python", "-m", "worker.webhooks"]

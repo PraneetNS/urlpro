@@ -6,7 +6,7 @@ import html
 
 from fastapi.responses import HTMLResponse
 
-from app.receipt_theme import SHARED_RECEIPT_CSS
+from app.receipt_theme import SHARED_RECEIPT_CSS, html_open_tag
 
 PRIVATE_PAGE_HEADERS = {
     "X-Robots-Tag": "noindex, nofollow",
@@ -15,9 +15,9 @@ PRIVATE_PAGE_HEADERS = {
 }
 
 
-def _page(title: str, body: str) -> str:
+def _page(title: str, body: str, *, theme: str | None = None) -> str:
     return f"""<!doctype html>
-<html lang="en">
+{html_open_tag(theme)}
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -46,12 +46,13 @@ def message_page(
     status_code: int,
     preview_url: str | None = None,
     headers: dict[str, str] | None = None,
+    theme: str | None = None,
 ) -> HTMLResponse:
     body = f"<p>{html.escape(message)}</p>"
     if preview_url is not None:
         body += f'<p><a href="{html.escape(preview_url, quote=True)}">View receipt</a></p>'
     return HTMLResponse(
-        _page(title, body),
+        _page(title, body, theme=theme),
         status_code=status_code,
         headers={**PRIVATE_PAGE_HEADERS, **(headers or {})},
     )
@@ -65,6 +66,7 @@ def gate_page(
     error: str | None = None,
     status_code: int = 200,
     headers: dict[str, str] | None = None,
+    theme: str | None = None,
 ) -> HTMLResponse:
     if gate_type == "password":
         title, label, field = "This link needs a password", "Password", 'type="password"'
@@ -81,7 +83,7 @@ def gate_page(
       <button type="submit" class="btn-primary">Continue</button>
     </form>"""
     return HTMLResponse(
-        _page(title, body),
+        _page(title, body, theme=theme),
         status_code=status_code,
         headers={**PRIVATE_PAGE_HEADERS, **(headers or {})},
     )

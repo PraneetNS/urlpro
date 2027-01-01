@@ -1,46 +1,31 @@
-"""Shared thermal-printer receipt CSS tokens and theme toggle for server-rendered HTML pages.
+"""Shared thermal-printer receipt CSS tokens and server-side theme cookie helper.
 
 Strict two-colour palette: ink (#14213D) and paper (#F5F0E6) plus tints only.
-Dark mode swaps ink and paper, follows prefers-color-scheme, and honours the saved toggle.
+Dark mode swaps ink and paper, follows prefers-color-scheme, and honours the theme cookie
+without any inline script.
 """
 
 from __future__ import annotations
 
-THEME_INIT_SCRIPT = """<script>
-(function(){try{var s=localStorage.getItem("shorttrace-theme");
-if(s==="dark"||s==="light"){document.documentElement.dataset.theme=s;}}catch(e){}})();
-</script>"""
+from fastapi import Request
 
-THEME_TOGGLE_SCRIPT = """<script>
-(function(){
-  var btn=document.getElementById("rcpt-theme-toggle");
-  if(!btn)return;
-  function cur(){
-    var s=document.documentElement.dataset.theme;
-    if(s==="dark"||s==="light")return s;
-    return window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches
-      ?"dark":"light";
-  }
-  function sync(){
-    var dark=cur()==="dark";
-    btn.textContent=dark?"LIGHT":"DARK";
-    btn.setAttribute("aria-pressed",dark?"true":"false");
-    btn.setAttribute("aria-label",dark?"Switch to light mode":"Switch to dark mode");
-  }
-  btn.addEventListener("click",function(){
-    var next=cur()==="dark"?"light":"dark";
-    document.documentElement.dataset.theme=next;
-    try{localStorage.setItem("shorttrace-theme",next);}catch(e){}
-    sync();
-  });
-  sync();
-})();
-</script>"""
+THEME_COOKIE_NAME = "shorttrace_theme"
 
-THEME_TOGGLE_BUTTON = (
-    '<button id="rcpt-theme-toggle" type="button" class="theme-btn" '
-    'aria-pressed="false" aria-label="Switch to dark mode">DARK</button>'
-)
+
+def read_theme_cookie(request: Request | None) -> str | None:
+    """Read the persisted theme preference cookie ('light' or 'dark'), ignoring anything else."""
+    if request is None:
+        return None
+    raw = (request.cookies.get(THEME_COOKIE_NAME) or "").strip().lower()
+    return raw if raw in {"light", "dark"} else None
+
+
+def html_open_tag(theme: str | None) -> str:
+    """Emit the opening <html> tag with an optional validated data-theme attribute."""
+    if theme in {"light", "dark"}:
+        return f'<html lang="en" data-theme="{theme}">'
+    return '<html lang="en">'
+
 
 SHARED_RECEIPT_CSS = """
     :root {
@@ -99,13 +84,6 @@ SHARED_RECEIPT_CSS = """
       letter-spacing: 0.04em; text-transform: uppercase; text-decoration: none;
       color: var(--ink);
     }
-    .theme-btn {
-      font-family: var(--font-mono); font-size: 0.72rem; font-weight: 700;
-      letter-spacing: 0.08em; text-transform: uppercase; padding: 0.3rem 0.55rem;
-      background: var(--paper); color: var(--ink); border: 1.5px solid var(--ink);
-      border-radius: 2px; cursor: pointer;
-    }
-    .theme-btn:hover { background: var(--ink-10); }
     .card {
       position: relative;
       background: var(--paper);

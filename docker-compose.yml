@@ -30,7 +30,8 @@ services:
 
   migrate:
     build:
-      context: ./api
+      context: .
+      dockerfile: api/Dockerfile
     command: ["uv", "run", "--frozen", "--no-dev", "alembic", "upgrade", "head"]
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-receipts}:${POSTGRES_PASSWORD:-receipts}@db:5432/${POSTGRES_DB:-receipts}
@@ -41,7 +42,8 @@ services:
 
   api:
     build:
-      context: ./api
+      context: .
+      dockerfile: api/Dockerfile
     environment:
       REDIS_URL: redis://redis:6379/0
       EDGE_CACHE_SECONDS: ${EDGE_CACHE_SECONDS:-0}
@@ -81,7 +83,8 @@ services:
 
   worker:
     build:
-      context: ./worker
+      context: .
+      dockerfile: worker/Dockerfile
     environment:
       REDIS_URL: redis://redis:6379/0
       BASE_URL: ${BASE_URL:-http://localhost:8000}
@@ -100,7 +103,8 @@ services:
 
   analytics:
     build:
-      context: ./worker
+      context: .
+      dockerfile: worker/Dockerfile
     command: ["uv", "run", "--frozen", "--no-dev", "python", "-m", "worker.analytics"]
     environment:
       REDIS_URL: redis://redis:6379/0
@@ -115,7 +119,8 @@ services:
 
   webhooks:
     build:
-      context: ./worker
+      context: .
+      dockerfile: worker/Dockerfile
     command: ["uv", "run", "--frozen", "--no-dev", "python", "-m", "worker.webhooks"]
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-receipts}:${POSTGRES_PASSWORD:-receipts}@db:5432/${POSTGRES_DB:-receipts}

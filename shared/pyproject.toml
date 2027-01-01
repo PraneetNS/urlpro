@@ -1,0 +1,15 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "shorttrace-fetch"
+version = "0.1.0"
+description = "Shared hardened outbound HTTP/HTTPS fetcher for ShortTrace API and worker"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "httpx>=0.28.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["shorttrace_fetch"]

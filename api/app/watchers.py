@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
+import html
 import re
 import secrets
 from datetime import UTC, datetime
 from typing import Annotated
+from urllib.parse import parse_qs
 from xml.sax.saxutils import escape as xml_escape
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, status
@@ -21,11 +25,15 @@ from app.links import load_link_or_404
 from app.mailer import Mailer
 from app.models import Change, Link, LinkWatcher, Snapshot
 from app.notice import KIND_LABELS, cap_excerpt_pair
-from app.pages import message_page
+from app.pages import PRIVATE_PAGE_HEADERS, _page, message_page
 from app.rate_limit import get_client_ip
+from app.receipt_theme import read_theme_cookie
 from app.throttle import Limit, client_subject, reserve_attempt
 
 _EMAIL_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$")
+_WATCH_ACCEPTED_MESSAGE = (
+    "If this address is not already watching this link, we sent a confirmation email."
+)
 
 
 class WatchRequest(BaseModel):
@@ -39,6 +47,13 @@ class WatchResponse(BaseModel):
 
 def hash_watch_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def _stable_unsubscribe_token(cfg: Settings, link_id: int, email: str) -> str:
+    """Deterministic unguessable unsubscribe token per (link, email) so old links never break."""
+    key = (cfg.admin_token or cfg.database_url).encode("utf-8")
+    digest = hmac.new(key, f"watch-unsub:{link_id}:{email}".encode(), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
 
 def _normalize_email(raw: str) -> str:
@@ -71,6 +86,48 @@ def _iso_utc(dt: datetime | None) -> str:
     if val.tzinfo is None:
         val = val.replace(tzinfo=UTC)
     return val.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+async def _extract_post_token(request: Request, query_token: str | None) -> str:
+    """Read token from query string (RFC 8058 one-click POST) or form body."""
+    if query_token and 16 <= len(query_token.strip()) <= 128:
+        return query_token.strip()
+    raw_body = (await request.body()).decode("utf-8", errors="replace")
+    parsed = parse_qs(raw_body, keep_blank_values=False)
+    form_tok = (parsed.get("token") or [""])[0].strip()
+    if 16 <= len(form_tok) <= 128:
+        return form_tok
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        detail="Missing or invalid token.",
+    )
+
+
+def _action_confirm_page(
+    *,
+    title: str,
+    description: str,
+    action_url: str,
+    token: str,
+    button_label: str,
+    theme: str | None,
+) -> HTMLResponse:
+    safe_token = html.escape(token, quote=True)
+    safe_action = html.escape(action_url, quote=True)
+    safe_desc = html.escape(description, quote=True)
+    safe_btn = html.escape(button_label, quote=True)
+    body = (
+        f"<p>{safe_desc}</p>"
+        f'<form method="post" action="{safe_action}">'
+        f'<input type="hidden" name="token" value="{safe_token}" />'
+        f'<button type="submit" class="btn-primary">{safe_btn}</button>'
+        "</form>"
+    )
+    return HTMLResponse(
+        _page(title, body, theme=theme),
+        status_code=status.HTTP_200_OK,
+        headers=PRIVATE_PAGE_HEADERS,
+    )
 
 
 def render_atom_feed(
@@ -182,10 +239,19 @@ def mount_watch_routes(app: FastAPI, cfg: Settings, mailer: Mailer) -> None:
         background_tasks: BackgroundTasks,
         db: Annotated[Session, Depends(get_db)],
     ) -> WatchResponse:
+        email = _normalize_email(payload.email)
         client_ip = get_client_ip(request, cfg.trusted_proxy_list)
         wait = reserve_attempt(
             db,
-            [Limit("watch", client_subject(client_ip), max_attempts=10, window_seconds=300)],
+            [
+                Limit("watch", client_subject(client_ip), max_attempts=10, window_seconds=300),
+                Limit(
+                    "watch_rcpt",
+                    hash_watch_token(email),
+                    max_attempts=3,
+                    window_seconds=3600,
+                ),
+            ],
         )
         if wait is not None:
             raise HTTPException(
@@ -194,7 +260,6 @@ def mount_watch_routes(app: FastAPI, cfg: Settings, mailer: Mailer) -> None:
                 headers={"Retry-After": str(wait)},
             )
 
-        email = _normalize_email(payload.email)
         link = _require_public_watchable_link(db, code)
 
         if not mailer.enabled:
@@ -203,17 +268,23 @@ def mount_watch_routes(app: FastAPI, cfg: Settings, mailer: Mailer) -> None:
                 detail="Email alerts are not configured on this server. Use the Atom feed instead.",
             )
 
-        confirm_token = secrets.token_urlsafe(32)
-        unsub_token = secrets.token_urlsafe(32)
-        confirm_hash = hash_watch_token(confirm_token)
-        unsub_hash = hash_watch_token(unsub_token)
-
         existing = db.execute(
             select(LinkWatcher).where(
                 LinkWatcher.link_id == link.id,
                 LinkWatcher.email == email,
             )
         ).scalar_one_or_none()
+
+        # Already confirmed: never unconfirm, never rotate unsubscribe token, never re-email,
+        # and return the exact same response as a new subscription.
+        if existing is not None and existing.confirmed and existing.unsubscribed_at is None:
+            return WatchResponse(status="accepted", message=_WATCH_ACCEPTED_MESSAGE)
+
+        confirm_token = secrets.token_urlsafe(32)
+        confirm_hash = hash_watch_token(confirm_token)
+        unsub_token = _stable_unsubscribe_token(cfg, link.id, email)
+        unsub_hash = hash_watch_token(unsub_token)
+
         if existing is None:
             db.add(
                 LinkWatcher(
@@ -227,7 +298,9 @@ def mount_watch_routes(app: FastAPI, cfg: Settings, mailer: Mailer) -> None:
             )
         else:
             existing.confirm_token_hash = confirm_hash
-            existing.unsubscribe_token_hash = unsub_hash
+            # Preserve existing unsubscribe_token_hash so earlier unsubscribe links never break.
+            if not existing.unsubscribe_token_hash:
+                existing.unsubscribe_token_hash = unsub_hash
             existing.confirmed = False
             existing.unsubscribed_at = None
         db.commit()
@@ -249,17 +322,31 @@ def mount_watch_routes(app: FastAPI, cfg: Settings, mailer: Mailer) -> None:
             "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
         }
         background_tasks.add_task(mailer.send, email, subject, body, headers=headers)
-        return WatchResponse(
-            status="pending_confirmation",
-            message="Check your inbox to confirm email alerts for this link.",
-        )
+        return WatchResponse(status="accepted", message=_WATCH_ACCEPTED_MESSAGE)
 
     @app.get("/api/watch/confirm", tags=["watch"])
-    def confirm_watch(
+    def confirm_watch_page(
+        request: Request,
         token: Annotated[str, Query(min_length=16, max_length=128)],
-        db: Annotated[Session, Depends(get_db)],
     ) -> HTMLResponse:
-        digest = hash_watch_token(token.strip())
+        return _action_confirm_page(
+            title="Confirm email alerts",
+            description="Press the button below to confirm email alerts for this ShortTrace link.",
+            action_url="/api/watch/confirm",
+            token=token.strip(),
+            button_label="Confirm alerts",
+            theme=read_theme_cookie(request),
+        )
+
+    @app.post("/api/watch/confirm", tags=["watch"])
+    async def confirm_watch(
+        request: Request,
+        db: Annotated[Session, Depends(get_db)],
+        token: Annotated[str | None, Query(min_length=16, max_length=128)] = None,
+    ) -> HTMLResponse:
+        theme = read_theme_cookie(request)
+        raw_token = await _extract_post_token(request, token)
+        digest = hash_watch_token(raw_token)
         watcher = db.execute(
             select(LinkWatcher).where(LinkWatcher.confirm_token_hash == digest)
         ).scalar_one_or_none()
@@ -268,6 +355,7 @@ def mount_watch_routes(app: FastAPI, cfg: Settings, mailer: Mailer) -> None:
                 "Confirmation link invalid",
                 "This confirmation link has already been used or is invalid.",
                 status_code=status.HTTP_404_NOT_FOUND,
+                theme=theme,
             )
 
         watcher.confirmed = True
@@ -283,14 +371,32 @@ def mount_watch_routes(app: FastAPI, cfg: Settings, mailer: Mailer) -> None:
             "You will receive an email when ShortTrace confirms a meaningful change on this link.",
             status_code=status.HTTP_200_OK,
             preview_url=preview_url,
+            theme=theme,
         )
 
-    @app.api_route("/api/watch/unsubscribe", methods=["GET", "POST"], tags=["watch"])
-    def unsubscribe_watch(
+    @app.get("/api/watch/unsubscribe", tags=["watch"])
+    def unsubscribe_watch_page(
+        request: Request,
         token: Annotated[str, Query(min_length=16, max_length=128)],
-        db: Annotated[Session, Depends(get_db)],
     ) -> HTMLResponse:
-        digest = hash_watch_token(token.strip())
+        return _action_confirm_page(
+            title="Unsubscribe from alerts",
+            description="Press the button below to stop receiving email alerts for this link.",
+            action_url="/api/watch/unsubscribe",
+            token=token.strip(),
+            button_label="Unsubscribe",
+            theme=read_theme_cookie(request),
+        )
+
+    @app.post("/api/watch/unsubscribe", tags=["watch"])
+    async def unsubscribe_watch(
+        request: Request,
+        db: Annotated[Session, Depends(get_db)],
+        token: Annotated[str | None, Query(min_length=16, max_length=128)] = None,
+    ) -> HTMLResponse:
+        theme = read_theme_cookie(request)
+        raw_token = await _extract_post_token(request, token)
+        digest = hash_watch_token(raw_token)
         watcher = db.execute(
             select(LinkWatcher).where(LinkWatcher.unsubscribe_token_hash == digest)
         ).scalar_one_or_none()
@@ -299,6 +405,7 @@ def mount_watch_routes(app: FastAPI, cfg: Settings, mailer: Mailer) -> None:
                 "Unsubscribe link invalid",
                 "This unsubscribe link is not valid.",
                 status_code=status.HTTP_404_NOT_FOUND,
+                theme=theme,
             )
 
         watcher.unsubscribed_at = datetime.now(UTC)
@@ -309,4 +416,5 @@ def mount_watch_routes(app: FastAPI, cfg: Settings, mailer: Mailer) -> None:
             "Unsubscribed",
             "You have been unsubscribed and will receive no more alerts for this link.",
             status_code=status.HTTP_200_OK,
+            theme=theme,
         )

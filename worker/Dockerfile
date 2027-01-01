@@ -6,10 +6,11 @@ WORKDIR /app
 
 ENV FASTEMBED_CACHE_PATH=/app/.model_cache
 
-COPY pyproject.toml uv.lock ./
+COPY shared /shared
+COPY worker/pyproject.toml worker/uv.lock ./
 RUN uv sync --frozen --no-dev
 
-COPY worker ./worker
+COPY worker/worker ./worker
 
 # Bake the small multilingual CPU embedding model into the image so runtime never fetches models.
 RUN uv run --frozen --no-dev python -c "from worker.embeddings import get_embedder; get_embedder()"
