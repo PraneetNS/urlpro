@@ -139,6 +139,17 @@ def _damerau_levenshtein(a: str, b: str) -> int:
     return dp[la][lb]
 
 
+def _extract_registrable_domain(hostname: str) -> str:
+    host = hostname.lower().rstrip(".")
+    labels = [p for p in host.split(".") if p]
+    if len(labels) <= 2:
+        return host
+    tail2 = ".".join(labels[-2:])
+    if tail2 in _MULTI_PART_TLDS and len(labels) >= 3:
+        return ".".join(labels[-3:])
+    return tail2
+
+
 def _non_tld_labels(hostname: str) -> list[str]:
     host = hostname.lower().rstrip(".")
     labels = [p for p in host.split(".") if p]

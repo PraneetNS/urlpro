@@ -644,3 +644,49 @@ class PasswordReset(Base):
     user_id: Mapped[int] = _user_fk()
     token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class LinkWatcher(Base):
+    """Email subscriber watching a link for confirmed changes."""
+
+    __tablename__ = "link_watchers"
+    __table_args__ = (
+        UniqueConstraint("link_id", "email", name="uq_link_watchers_link_email"),
+        UniqueConstraint("unsubscribe_token_hash", name="uq_link_watchers_unsub_hash"),
+        Index("ix_link_watchers_link_id", "link_id"),
+        Index("ix_link_watchers_confirm_hash", "confirm_token_hash"),
+    )
+
+    id: Mapped[int] = _pk()
+    link_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("links.id", ondelete="CASCADE"), nullable=False
+    )
+    email: Mapped[str] = mapped_column(String(254), nullable=False)
+    confirm_token_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    unsubscribe_token_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    confirmed: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
+    unsubscribed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = _created()
+
+
+class WatcherDelivery(Base):
+    """Deduplication ledger so multiple workers never send duplicate watch emails."""
+
+    __tablename__ = "watcher_deliveries"
+    __table_args__ = (
+        UniqueConstraint(
+            "watcher_id", "change_id", name="uq_watcher_deliveries_watcher_change"
+        ),
+        Index("ix_watcher_deliveries_watcher_id", "watcher_id"),
+    )
+
+    id: Mapped[int] = _pk()
+    watcher_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("link_watchers.id", ondelete="CASCADE"), nullable=False
+    )
+    change_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("changes.id", ondelete="CASCADE"), nullable=False
+    )
+    sent_at: Mapped[datetime] = _created()

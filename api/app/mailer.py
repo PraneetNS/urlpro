@@ -37,7 +37,14 @@ class Mailer:
     def enabled(self) -> bool:
         return bool(self._cfg.smtp_host)
 
-    def send(self, to: str, subject: str, body: str) -> bool:
+    def send(
+        self,
+        to: str,
+        subject: str,
+        body: str,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> bool:
         """Send one message, trying again after short outages.
 
         Slow, so call it after the response. Failures are logged and raise an alert, without
@@ -50,7 +57,7 @@ class Mailer:
             if delay:
                 self._sleep(delay)
             try:
-                self._deliver(to, subject, body)
+                self._deliver(to, subject, body, headers=headers)
                 return True
             except (smtplib.SMTPRecipientsRefused, ValueError) as exc:
                 # A bad address stays bad, and is no reason to wake anyone.
@@ -64,7 +71,14 @@ class Mailer:
         )
         return False
 
-    def _deliver(self, to: str, subject: str, body: str) -> None:
+    def _deliver(
+        self,
+        to: str,
+        subject: str,
+        body: str,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         cfg = self._cfg
         message = EmailMessage()
         message["From"] = cfg.smtp_from
@@ -73,6 +87,8 @@ class Mailer:
         message["Date"] = formatdate()
         message["Message-ID"] = make_msgid(domain=cfg.smtp_from.rpartition("@")[2].strip("> "))
         message["Auto-Submitted"] = "auto-generated"
+        for k, v in (headers or {}).items():
+            message[k] = v
         message.set_content(body)
 
         if cfg.smtp_security == "tls":

@@ -29,6 +29,7 @@ from worker.risk import RiskAssessment, assess_risk
 from worker.robots import RobotsDecision, check_robots_txt
 from worker.schedule import CONFIRMATION_DELAY, compute_next_check_at, should_mark_dead
 from worker.threats import ThreatBlockedError, block_link, check_fetched
+from worker.watch_alerts import dispatch_watcher_alerts
 from worker.webhooks import queue_event
 
 logger = logging.getLogger("receipts.worker.queue")
@@ -1034,6 +1035,14 @@ def _process_confirm_change_job(
             link_id=job.link_id,
             job_type="recheck",
             run_at=compute_next_check_at(created_at, now),
+        )
+
+    if confirmed_ids:
+        dispatch_watcher_alerts(
+            engine,
+            link_id=job.link_id,
+            confirmed_change_ids=confirmed_ids,
+            now=now,
         )
 
     return "confirmed" if confirmed_ids else "dismissed_transient"

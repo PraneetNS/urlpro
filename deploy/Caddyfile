@@ -22,14 +22,14 @@
     }
 
     # API & health routes
-    @api path /health /api /api/*
+    @api path /health /ready /api /api/*
     handle @api {
         reverse_proxy api:8000
     }
 
     # SPA routes and preview pages (/{code}+)
     @web {
-        path / /account /account/ /reset /reset/ /manage/* /stats/* /developer /developer/ /pages /pages/ /admin /admin/* /privacy /removal /assets/* /favicon* /index.html /*+
+        path / /account /account/ /reset /reset/ /manage/* /stats/* /developer /developer/ /pages /pages/ /admin /admin/* /privacy /removal /terms /assets/* /favicon* /index.html /manifest.webmanifest /sw.js /icon-*.png /*+
     }
     handle @web {
         reverse_proxy web:80

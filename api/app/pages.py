@@ -87,14 +87,29 @@ def gate_page(
     )
 
 
-def preview_card(*, url: str, title: str, description: str | None, host: str) -> HTMLResponse:
+def preview_card(
+    *,
+    url: str,
+    title: str,
+    description: str | None,
+    host: str,
+    image_url: str | None = None,
+) -> HTMLResponse:
     """What chat apps read to draw a card. The real site is always named next to the text."""
     text = f"{description} (opens {host})" if description else f"Opens {host}"
-    tags = {"og:type": "website", "og:url": url, "og:title": title, "og:description": text}
+    tags: dict[str, str] = {
+        "og:type": "website",
+        "og:url": url,
+        "og:title": title,
+        "og:description": text,
+    }
+    if image_url:
+        tags["og:image"] = image_url
     metas = "\n  ".join(
         f'<meta property="{name}" content="{html.escape(value, quote=True)}" />'
         for name, value in tags.items()
     )
+    twitter_card = "summary_large_image" if image_url else "summary"
     return HTMLResponse(
         f"""<!doctype html>
 <html lang="en">
@@ -103,7 +118,7 @@ def preview_card(*, url: str, title: str, description: str | None, host: str) ->
   <meta name="robots" content="noindex, nofollow" />
   <title>{html.escape(title)}</title>
   {metas}
-  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:card" content="{twitter_card}" />
 </head>
 <body><p>{html.escape(title)}</p><p>{html.escape(text)}</p></body>
 </html>""",

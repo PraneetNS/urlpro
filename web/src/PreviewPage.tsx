@@ -124,6 +124,40 @@ export function PreviewPage({ code }: PreviewPageProps) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [reportedIds, setReportedIds] = useState<Record<number, "submitting" | "done" | "error">>({});
+  const [watchEmail, setWatchEmail] = useState("");
+  const [watchStatus, setWatchStatus] = useState<string | null>(null);
+  const [watchError, setWatchError] = useState<string | null>(null);
+  const [watching, setWatching] = useState(false);
+
+  async function handleWatchSubmit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setWatchStatus(null);
+    setWatchError(null);
+    const trimmed = watchEmail.trim();
+    if (!trimmed) {
+      setWatchError("Enter an email address.");
+      return;
+    }
+    setWatching(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/links/${encodeURIComponent(code)}/watch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: trimmed }),
+      });
+      const body = (await res.json().catch(() => ({}))) as { message?: string; detail?: string };
+      if (!res.ok) {
+        setWatchError(body.detail ?? `Watch request failed (HTTP ${res.status}).`);
+        return;
+      }
+      setWatchStatus(body.message ?? "Check your inbox to confirm email alerts.");
+      setWatchEmail("");
+    } catch {
+      setWatchError("Could not reach the ShortTrace API.");
+    } finally {
+      setWatching(false);
+    }
+  }
 
   // Always mark preview pages noindex.
   useEffect(() => {
@@ -466,6 +500,50 @@ export function PreviewPage({ code }: PreviewPageProps) {
                   </article>
                 );
               })}
+            </section>
+          )}
+
+          {data.status === "active" && !data.destination_hidden && (
+            <section className="rcpt-card rcpt-form" aria-label="Watch this link">
+              <div className="rcpt-header rcpt-tight">
+                <h2 className="rcpt-title" style={{ margin: 0 }}>
+                  Watch this link
+                </h2>
+                <a
+                  href={`${API_BASE_URL}/api/links/${encodeURIComponent(data.code)}/feed.atom`}
+                  className="rcpt-btn"
+                >
+                  Atom feed
+                </a>
+              </div>
+              <form onSubmit={handleWatchSubmit} className="rcpt-form">
+                <label htmlFor="watch-email">
+                  Email alerts (confirm by email, one-click unsubscribe)
+                  <input
+                    id="watch-email"
+                    type="email"
+                    required
+                    placeholder="you@example.com"
+                    value={watchEmail}
+                    onChange={(e) => setWatchEmail(e.target.value)}
+                    disabled={watching}
+                    className="rcpt-input"
+                  />
+                </label>
+                <button type="submit" disabled={watching} className="rcpt-btn">
+                  {watching ? "Subscribing…" : "Watch by email"}
+                </button>
+              </form>
+              {watchStatus && (
+                <p role="status" className="rcpt-saved">
+                  {watchStatus}
+                </p>
+              )}
+              {watchError && (
+                <p role="alert" className="rcpt-error">
+                  {watchError}
+                </p>
+              )}
             </section>
           )}
         </>

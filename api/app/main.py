@@ -28,6 +28,7 @@ from app.accounts import (
 from app.alerts import AlertNotifier
 from app.analytics import QR_SOURCE, describe_click, wants_preview_card
 from app.bio_pages import register_bio_page_routes
+from app.check_url import HardenedFetchOutcome, mount_check_route
 from app.config import Settings, get_settings
 from app.db import check_db_connection, get_db
 from app.developer import (
@@ -70,12 +71,15 @@ from app.models import (
     User,
 )
 from app.notice import (
+    KIND_LABELS,
     NoticeChangeItem,
     cap_excerpt_pair,
+    format_utc_timestamp,
     render_change_notice_html,
     render_risk_warning_html,
 )
 from app.pages import gate_page, message_page, preview_card
+from app.png_card import render_change_card_png
 from app.rate_limit import get_client_ip
 from app.routing import (
     VARIANT_COOKIE,
@@ -95,6 +99,7 @@ from app.security import (
     hash_token,
 )
 from app.throttle import Limit, client_subject, refund_attempt, reserve_attempt
+from app.watchers import mount_watch_routes
 
 configure_structured_logging("api")
 logger = logging.getLogger("receipts.api")
@@ -364,6 +369,8 @@ def create_app(
     hot_cache: HotCache | None = None,
     mailer: Mailer | None = None,
     txt_lookup: TxtLookup = lookup_txt,
+    check_fetch_fn: Callable[[str], HardenedFetchOutcome] | None = None,
+    check_rdap_fetch_fn: Callable[[str], HardenedFetchOutcome] | None = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
     cfg.validate_production_config()
@@ -551,6 +558,49 @@ def create_app(
             ).model_dump(mode="json")
         db.commit()
         return response
+
+    @app.get("/api/links/{code}/card.png", tags=["links"])
+    def get_link_change_card_png(
+        code: str,
+        db: Annotated[Session, Depends(get_db)],
+    ) -> Response:
+        link = load_link_or_404(db, code)
+        if link.status in {"deleted", "blocked"} or link.disabled_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail="This link is no longer available.",
+            )
+        if link.gate_type is not None or link.card_title is not None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Change preview card is unavailable for this link.",
+            )
+        net_notice_changes = _load_net_notice_changes(db, link.id)
+        if not net_notice_changes:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No confirmed changes to render.",
+            )
+        top = net_notice_changes[0]
+        png_bytes = render_change_card_png(
+            code=link.code,
+            host=urlsplit(link.target_url).hostname or link.target_url,
+            kind_label=KIND_LABELS.get(top.kind, top.kind.title()),
+            before_excerpt=top.before_excerpt,
+            after_excerpt=top.after_excerpt,
+            from_timestamp=format_utc_timestamp(top.from_fetched_at),
+            to_timestamp=format_utc_timestamp(top.to_fetched_at),
+        )
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store"},
+        )
+
+    mount_watch_routes(app, cfg, mail)
+    mount_check_route(
+        app, cfg, fetch_fn=check_fetch_fn, rdap_fetch_fn=check_rdap_fetch_fn
+    )
 
     @app.get(
         "/api/links/{code}",
@@ -1091,20 +1141,41 @@ def create_app(
             return refused
         if link.gate_type is not None:
             return gate_page(code=link.code, gate_type=link.gate_type, query=qr_query(request))
-        if link.card_title is not None and wants_preview_card(request):
+        if wants_preview_card(request):
             risk = _load_latest_risk(db, link)
             if risk is None or risk.level != "high":
-                return count_click(
-                    preview_card(
-                        url=link_url(cfg, link),
-                        title=link.card_title,
-                        description=link.card_description,
-                        host=urlsplit(link.target_url).hostname or "another site",
-                    ),
-                    request,
-                    link_id=link.id,
-                    destination_id=link.id,
-                )
+                host_name = urlsplit(link.target_url).hostname or "another site"
+                if link.card_title is not None:
+                    return count_click(
+                        preview_card(
+                            url=link_url(cfg, link),
+                            title=link.card_title,
+                            description=link.card_description,
+                            host=host_name,
+                        ),
+                        request,
+                        link_id=link.id,
+                        destination_id=link.id,
+                    )
+                net_notice_changes = _load_net_notice_changes(db, link.id)
+                if net_notice_changes:
+                    top = net_notice_changes[0]
+                    label = KIND_LABELS.get(top.kind, top.kind.title())
+                    return count_click(
+                        preview_card(
+                            url=link_url(cfg, link),
+                            title=f"Page changed ({label}) — ShortTrace",
+                            description=(
+                                f"We saw a {label.lower()} on this link. "
+                                "View the receipt for before and after excerpts."
+                            ),
+                            host=host_name,
+                            image_url=f"{cfg.base_url.rstrip('/')}/api/links/{link.code}/card.png",
+                        ),
+                        request,
+                        link_id=link.id,
+                        destination_id=link.id,
+                    )
         if link.max_clicks is not None and is_automated_visit(request):
             # Shown instead of a redirect: a bot name must not be a way around the click cap.
             return count_click(

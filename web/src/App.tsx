@@ -22,6 +22,27 @@ interface CreatedLink {
   warnings?: string[];
 }
 
+interface UrlCheckResult {
+  url: string;
+  final_url: string;
+  level: "low" | "caution" | "high";
+  reasons: string[];
+  rdap_status: "ok" | "unknown";
+  fetched: boolean;
+  warnings: string[];
+}
+
+function extractSharedUrl(search: string): string | null {
+  const params = new URLSearchParams(search);
+  const direct = params.get("url")?.trim();
+  if (direct && /^https?:\/\//i.test(direct)) {
+    return direct;
+  }
+  const text = params.get("text")?.trim() ?? "";
+  const match = /https?:\/\/[^\s<>"]+/.exec(text);
+  return match ? match[0] : null;
+}
+
 function parsePreviewCode(pathname: string): string | null {
   const match = /^\/([A-Za-z0-9_-]+)\+$/.exec(pathname);
   return match ? match[1] : null;
@@ -63,12 +84,21 @@ export function App() {
 }
 
 function CreateLinkPage() {
-  const [url, setUrl] = useState("");
+  const [sharedPrefill] = useState<string | null>(() => extractSharedUrl(window.location.search));
+  const [url, setUrl] = useState(() => sharedPrefill ?? "");
   const [submitting, setSubmitting] = useState(false);
+  const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [domains, setDomains] = useState<string[] | null>(null);
   const [slug, setSlug] = useState("");
   const [domain, setDomain] = useState("");
+  const [checkResult, setCheckResult] = useState<UrlCheckResult | null>(null);
+
+  useEffect(() => {
+    if (sharedPrefill) {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+  }, [sharedPrefill]);
 
   // Own link names and domains need an account. Everyone else sees the plain form.
   useEffect(() => {
@@ -79,6 +109,34 @@ function CreateLinkPage() {
   }, []);
   const [result, setResult] = useState<CreatedLink | null>(null);
   const [copiedField, setCopiedField] = useState<"url" | "token" | null>(null);
+
+  async function handleCheckOnly() {
+    setError(null);
+    setCheckResult(null);
+    const trimmed = url.trim();
+    if (!trimmed) {
+      setError("Please enter a URL.");
+      return;
+    }
+    setChecking(true);
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/check`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: trimmed }),
+      });
+      const data = (await response.json()) as UrlCheckResult & { detail?: string };
+      if (!response.ok) {
+        setError(data.detail ?? `Check failed with status ${response.status}.`);
+        return;
+      }
+      setCheckResult(data);
+    } catch {
+      setError("Could not reach the ShortTrace API. Please try again.");
+    } finally {
+      setChecking(false);
+    }
+  }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -145,6 +203,11 @@ function CreateLinkPage() {
       </p>
 
       <form onSubmit={handleSubmit} className="rcpt-card rcpt-form">
+        {sharedPrefill && (
+          <div role="status" className="rcpt-notice-box">
+            Shared URL pre-filled. Review it and click Create short link to confirm.
+          </div>
+        )}
         <label htmlFor="target-url">
           Destination URL
           <input
@@ -192,10 +255,53 @@ function CreateLinkPage() {
             )}
           </details>
         )}
-        <button type="submit" disabled={submitting} className="rcpt-btn rcpt-btn-primary">
+        <button type="submit" disabled={submitting || checking} className="rcpt-btn rcpt-btn-primary">
           {submitting ? "Creating…" : "Create short link"}
         </button>
+        <button
+          type="button"
+          disabled={submitting || checking}
+          onClick={handleCheckOnly}
+          className="rcpt-btn"
+          style={{ width: "100%" }}
+        >
+          {checking ? "Checking URL…" : "Check URL without shortening"}
+        </button>
       </form>
+
+      {checkResult && (
+        <section aria-label="URL risk check" className="rcpt-card rcpt-form rcpt-print-in">
+          <div className="rcpt-header rcpt-tight">
+            <span
+              className={
+                checkResult.level === "high"
+                  ? "rcpt-pill rcpt-pill-blocked"
+                  : checkResult.level === "caution"
+                    ? "rcpt-pill rcpt-pill-changed"
+                    : "rcpt-pill rcpt-pill-pending"
+              }
+            >
+              Risk: {checkResult.level}
+            </span>
+            <span className="rcpt-meta">
+              {checkResult.fetched ? "Page inspected" : "URL-only check"}
+            </span>
+          </div>
+          <p className="rcpt-url">{checkResult.final_url}</p>
+          <ul className="rcpt-codes">
+            {checkResult.reasons.map((reason) => (
+              <li key={reason}>{reason}</li>
+            ))}
+          </ul>
+          {checkResult.warnings.length > 0 && (
+            <div role="status" className="rcpt-notice-box">
+              {checkResult.warnings.map((w) => (
+                <div key={w}>{w}</div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {error && (
         <div role="alert" className="rcpt-error">
