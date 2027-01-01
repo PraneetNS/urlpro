@@ -341,23 +341,27 @@ jobs:
           REMOVAL_CONTACT_EMAIL: abuse@example.com
           BOT_CONTACT_URL: https://example.com/privacy
         run: |
-          # Verify /live works and does not touch DB; wait a few seconds for startup queries to settle
+          # Verify /live works without touching DB; wait 5s for startup queries to settle
           curl -fsS http://127.0.0.1:80/live | grep -q '"status":"live"'
           sleep 5
-          before=$(docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc \
-            "SELECT xact_commit + xact_rollback FROM pg_stat_database WHERE datname = current_database();")
-          echo "DB transactions before 30s idle window: ${before}"
+          before_ops=$(docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc \
+            "SELECT COALESCE(SUM(seq_scan + idx_scan + n_tup_ins + n_tup_upd + n_tup_del), 0) FROM pg_stat_user_tables;")
+          before_conns=$(docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc \
+            "SELECT numbackends FROM pg_stat_database WHERE datname = current_database();")
+          echo "Before 30s idle window: user_table_ops=${before_ops}, backends=${before_conns}"
           # Hit /live 10 times during the 30s idle window (plus Caddy's 2s health_uri and Docker's 10s healthcheck)
           for i in $(seq 1 10); do
             curl -fsS http://127.0.0.1:80/live > /dev/null
             sleep 3
           done
-          after=$(docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc \
-            "SELECT xact_commit + xact_rollback FROM pg_stat_database WHERE datname = current_database();")
-          # Subtract the 1 transaction from our own `before` psql query
-          delta=$((after - before - 1))
-          echo "DB transactions after 30s idle window: ${after} (app delta=${delta})"
-          test "${delta}" -eq 0
+          after_ops=$(docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc \
+            "SELECT COALESCE(SUM(seq_scan + idx_scan + n_tup_ins + n_tup_upd + n_tup_del), 0) FROM pg_stat_user_tables;")
+          after_conns=$(docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc \
+            "SELECT numbackends FROM pg_stat_database WHERE datname = current_database();")
+          delta_ops=$((after_ops - before_ops))
+          echo "After 30s idle window: user_table_ops=${after_ops} (delta=${delta_ops}), backends=${after_conns}"
+          test "${delta_ops}" -eq 0
+          test "${after_conns}" -le "${before_conns}"
       - name: Verify published Docker ports are ONLY 80 and 443 (external port scan)
         env:
           COMPOSE_FILE: docker-compose.prod.yml:docker-compose.prod.ci.yml

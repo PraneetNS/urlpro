@@ -13,6 +13,7 @@ from sqlalchemy.engine import Engine
 from worker.fetcher import FetchBlockedError, FetchError, FetchResult, FetchSensitiveURLError
 from worker.queue import ClaimedJob, claim_next_job, process_job
 from worker.risk import RiskAssessment, assess_risk
+from worker.schedule import compute_confirmation_run_at
 
 
 def _offline_rdap(_url: str) -> FetchResult:
@@ -539,8 +540,8 @@ def test_change_confirmation_requires_10_minutes_and_dismisses_transient_changes
     # Not claimable at +5 minutes.
     assert claim_next_job(pg_engine, now=t1 + timedelta(minutes=5)) is None
 
-    # 3) At +10 minutes, v2 still present -> change is confirmed!
-    t2 = t1 + timedelta(minutes=10)
+    # 3) At next 15-min batch (>= 10 minutes), v2 still present -> change is confirmed!
+    t2 = compute_confirmation_run_at(t1)
     confirm_job = claim_next_job(pg_engine, now=t2)
     assert confirm_job is not None
     assert confirm_job.type == "confirm_change"
@@ -583,7 +584,7 @@ def test_change_confirmation_requires_10_minutes_and_dismisses_transient_changes
         == "change_pending_confirmation"
     )
 
-    t4 = t3 + timedelta(minutes=10)
+    t4 = compute_confirmation_run_at(t3)
     confirm2 = claim_next_job(pg_engine, now=t4)
     assert confirm2 is not None
     assert (
@@ -740,7 +741,7 @@ def test_transient_a_b_a_discards_candidate_and_failed_confirm_retries_then_conf
     )
 
     # 3) B -> A at t1+10m dismisses transient change AND discards candidate snapshot B.
-    t2 = t1 + timedelta(minutes=10)
+    t2 = compute_confirmation_run_at(t1)
     j2 = claim_next_job(pg_engine, now=t2)
     assert j2 is not None and j2.type == "confirm_change"
     assert (
@@ -784,7 +785,7 @@ def test_transient_a_b_a_discards_candidate_and_failed_confirm_retries_then_conf
     )
 
     # 5) First confirmation at t3+10m FAILS -> keeps candidate pending & retries confirm_change!
-    t4 = t3 + timedelta(minutes=10)
+    t4 = compute_confirmation_run_at(t3)
     j4 = claim_next_job(pg_engine, now=t4)
     assert j4 is not None and j4.type == "confirm_change"
 
@@ -804,7 +805,7 @@ def test_transient_a_b_a_discards_candidate_and_failed_confirm_retries_then_conf
     )
 
     # 6) Retry confirmation at t4+10m sees B -> confirms EXACTLY ONCE!
-    t5 = t4 + timedelta(minutes=10)
+    t5 = compute_confirmation_run_at(t4)
     j5 = claim_next_job(pg_engine, now=t5)
     assert j5 is not None and j5.type == "confirm_change"
     assert (
@@ -898,7 +899,7 @@ def test_worker_computes_net_changes_with_titles_noise_filters_and_never_reopens
         )
         == "change_pending_confirmation"
     )
-    t2 = t1 + timedelta(minutes=10)
+    t2 = compute_confirmation_run_at(t1)
     j2 = claim_next_job(pg_engine, now=t2)
     assert j2 is not None
     assert (
@@ -959,7 +960,7 @@ def test_worker_computes_net_changes_with_titles_noise_filters_and_never_reopens
         )
         == "change_pending_confirmation"
     )
-    t4 = t3 + timedelta(minutes=10)
+    t4 = compute_confirmation_run_at(t3)
     j4 = claim_next_job(pg_engine, now=t4)
     assert j4 is not None
     assert (
@@ -1226,7 +1227,7 @@ def test_edited_destination_is_rechecked_and_never_compared_with_the_old_page(
     # A real change on the new page is compared with the new page's first snapshot only.
     t1 = edited_at + timedelta(hours=6)
     assert _run("The Basic plan costs $120 per month.", t1) == "change_pending_confirmation"
-    t2 = t1 + timedelta(minutes=10)
+    t2 = compute_confirmation_run_at(t1)
     assert _run("The Basic plan costs $120 per month.", t2) == "confirmed"
     with pg_engine.connect() as conn:
         net = conn.execute(

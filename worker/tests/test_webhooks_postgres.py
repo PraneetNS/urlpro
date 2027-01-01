@@ -19,6 +19,7 @@ from worker.analytics import store_events
 from worker.fetcher import FetchBlockedError, FetchError, post_json
 from worker.queue import ClaimedJob, _insert_risk_check_in_tx, _record_scheduled_failure
 from worker.risk import RiskAssessment
+from worker.schedule import align_to_batch_window
 from worker.webhooks import RETRY_DELAYS, deliver_next, queue_event
 
 T0 = datetime(2027, 1, 1, tzinfo=UTC)
@@ -101,8 +102,9 @@ def test_failed_deliveries_are_retried_then_given_up(engine: Engine, failure) ->
     now = T0
     for delay in RETRY_DELAYS:
         assert deliver_next(engine, post_fn=post, now=now) == "pending"
-        assert deliver_next(engine, post_fn=post, now=now + delay - timedelta(seconds=1)) is None
-        now += delay
+        next_due = align_to_batch_window(now + delay)
+        assert deliver_next(engine, post_fn=post, now=next_due - timedelta(seconds=1)) is None
+        now = next_due
     assert deliver_next(engine, post_fn=post, now=now) == "failed"
     assert deliver_next(engine, post_fn=post, now=now + timedelta(days=9)) is None
     assert ids == ["1"] * 6
@@ -113,7 +115,7 @@ def test_retry_can_succeed(engine: Engine) -> None:
     _add_webhook(engine)
     _queue(engine)
     deliver_next(engine, post_fn=lambda *_a: 503, now=T0)
-    later = T0 + RETRY_DELAYS[0]
+    later = align_to_batch_window(T0 + RETRY_DELAYS[0])
     assert deliver_next(engine, post_fn=lambda *_a: 200, now=later) == "delivered"
     row = _deliveries(engine)[0]
     assert (row.attempts, row.response_status, row.last_error) == (2, 200, None)
