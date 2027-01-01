@@ -1225,7 +1225,7 @@ def test_edited_destination_is_rechecked_and_never_compared_with_the_old_page(
     assert _run("The Basic plan costs $99 per month.", first_recheck) == "unchanged"
 
     # A real change on the new page is compared with the new page's first snapshot only.
-    t1 = edited_at + timedelta(hours=6)
+    t1 = align_to_batch_window(edited_at + timedelta(hours=6))
     assert _run("The Basic plan costs $120 per month.", t1) == "change_pending_confirmation"
     t2 = compute_confirmation_run_at(t1)
     assert _run("The Basic plan costs $120 per month.", t2) == "confirmed"

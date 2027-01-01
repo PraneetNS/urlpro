@@ -269,6 +269,43 @@ jobs:
           echo "Running replicas: api=${api_count}, worker=${worker_count}"
           test "${api_count}" -eq 2
           test "${worker_count}" -eq 2
+      - name: Verify idle stack opens zero new DB connections and runs zero queries while /live runs
+        env:
+          COMPOSE_FILE: docker-compose.prod.yml:docker-compose.prod.ci.yml
+          SITE_DOMAIN: ":80"
+          POSTGRES_USER: receipts_prod
+          POSTGRES_DB: receipts_prod
+          DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@pgbouncer:5432/receipts_prod
+          DIRECT_DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@db:5432/receipts_prod
+          ADMIN_TOKEN: prod-ci-strong-admin-token-987654
+          REMOVAL_CONTACT_EMAIL: abuse@example.com
+          BOT_CONTACT_URL: https://example.com/privacy
+        run: |
+          # Wait for the initial backup dump and worker boot queries to finish settling
+          for i in $(seq 1 20); do
+            docker compose exec -T backup sh -c 'ls /backups/receipts_*.dump >/dev/null 2>&1' && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:80/live | grep -q '"status":"live"'
+          sleep 3
+          before_ops=$(docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc \
+            "SELECT COALESCE(SUM(seq_scan + idx_scan + n_tup_ins + n_tup_upd + n_tup_del), 0) FROM pg_stat_user_tables;")
+          before_conns=$(docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc \
+            "SELECT numbackends FROM pg_stat_database WHERE datname = current_database();")
+          echo "Before 30s idle window: user_table_ops=${before_ops}, backends=${before_conns}"
+          # Hit /live 10 times during the 30s idle window (plus Caddy's 2s health_uri and Docker's 10s healthcheck)
+          for i in $(seq 1 10); do
+            curl -fsS http://127.0.0.1:80/live > /dev/null
+            sleep 3
+          done
+          after_ops=$(docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc \
+            "SELECT COALESCE(SUM(seq_scan + idx_scan + n_tup_ins + n_tup_upd + n_tup_del), 0) FROM pg_stat_user_tables;")
+          after_conns=$(docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc \
+            "SELECT numbackends FROM pg_stat_database WHERE datname = current_database();")
+          delta_ops=$((after_ops - before_ops))
+          echo "After 30s idle window: user_table_ops=${after_ops} (delta=${delta_ops}), backends=${after_conns}"
+          test "${delta_ops}" -eq 0
+          test "${after_conns}" -le "${before_conns}"
       - name: Test job locking and prepared statements through PgBouncer transaction pooler
         env:
           COMPOSE_FILE: docker-compose.prod.yml:docker-compose.prod.ci.yml
@@ -329,45 +366,6 @@ jobs:
               conn.execute(text("TRUNCATE TABLE jobs, links RESTART IDENTITY CASCADE"))
           print("Verified: prepared statements and FOR UPDATE SKIP LOCKED work cleanly through PgBouncer transaction pooler.")
           PY
-      - name: Verify idle stack opens zero new DB connections and runs zero queries while /live runs
-        env:
-          COMPOSE_FILE: docker-compose.prod.yml:docker-compose.prod.ci.yml
-          SITE_DOMAIN: ":80"
-          POSTGRES_USER: receipts_prod
-          POSTGRES_DB: receipts_prod
-          DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@pgbouncer:5432/receipts_prod
-          DIRECT_DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@db:5432/receipts_prod
-          ADMIN_TOKEN: prod-ci-strong-admin-token-987654
-          REMOVAL_CONTACT_EMAIL: abuse@example.com
-          BOT_CONTACT_URL: https://example.com/privacy
-        run: |
-          # Verify /live works without touching DB; wait 5s for startup queries to settle
-          curl -fsS http://127.0.0.1:80/live | grep -q '"status":"live"'
-          sleep 5
-          before_ops=$(docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc \
-            "SELECT COALESCE(SUM(seq_scan + idx_scan + n_tup_ins + n_tup_upd + n_tup_del), 0) FROM pg_stat_user_tables;")
-          before_conns=$(docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc \
-            "SELECT numbackends FROM pg_stat_database WHERE datname = current_database();")
-          echo "Before 30s idle window: user_table_ops=${before_ops}, backends=${before_conns}"
-          # Hit /live 10 times during the 30s idle window (plus Caddy's 2s health_uri and Docker's 10s healthcheck)
-          for i in $(seq 1 10); do
-            curl -fsS http://127.0.0.1:80/live > /dev/null
-            sleep 3
-          done
-          after_ops=$(docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc \
-            "SELECT COALESCE(SUM(seq_scan + idx_scan + n_tup_ins + n_tup_upd + n_tup_del), 0) FROM pg_stat_user_tables;")
-          after_conns=$(docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc \
-            "SELECT numbackends FROM pg_stat_database WHERE datname = current_database();")
-          delta_ops=$((after_ops - before_ops))
-          echo "After 30s idle window: user_table_ops=${after_ops} (delta=${delta_ops}), backends=${after_conns}"
-          if [ "${delta_ops}" -ne 0 ]; then
-            docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
-              "SELECT relname, seq_scan, idx_scan, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_user_tables WHERE (seq_scan + idx_scan + n_tup_ins + n_tup_upd + n_tup_del) > 0 ORDER BY relname;"
-            docker compose exec -T db psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
-              "SELECT pid, usename, application_name, state, query FROM pg_stat_activity WHERE datname = current_database();"
-          fi
-          test "${delta_ops}" -eq 0
-          test "${after_conns}" -le "${before_conns}"
       - name: Verify published Docker ports are ONLY 80 and 443 (external port scan)
         env:
           COMPOSE_FILE: docker-compose.prod.yml:docker-compose.prod.ci.yml
