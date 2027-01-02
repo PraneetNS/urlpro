@@ -1,34 +1,6 @@
 import { useMemo, useState } from "react";
 import { ReceiptHeader, Stamp } from "../ui";
-import { isTrackingParam } from "./linkCleaner";
-
-const SENSITIVE_PARAM_NAMES = new Set([
-  "token",
-  "access_token",
-  "id_token",
-  "refresh_token",
-  "auth_token",
-  "session",
-  "session_id",
-  "sessionid",
-  "sid",
-  "key",
-  "api_key",
-  "apikey",
-  "secret",
-  "client_secret",
-  "password",
-  "passwd",
-  "pwd",
-  "auth",
-  "sig",
-  "signature",
-  "jwt",
-  "bearer",
-  "reset_token",
-  "magic_token",
-  "invite_token",
-]);
+import { isSensitiveParam, isTrackingParam } from "./linkCleaner";
 
 const REDIRECT_PARAM_NAMES = new Set(["url", "u", "q", "next", "to", "target", "redirect", "dest", "continue"]);
 
@@ -110,7 +82,7 @@ function analyzeUrl(raw: string): { report: XrayReport | null; error: string | n
 
   const lowerPath = parsed.pathname.toLowerCase();
   const looksLikeBounce =
-    lowerPath.includes("/redirect") || lowerPath.includes("/out") || lowerPath === "/url";
+    /\/(redirect|redir|out|url)(\/|$)/.test(lowerPath);
   const pathNote = looksLikeBounce
     ? "Path resembles a bounce or redirect handler."
     : pathSegments.length === 0
@@ -120,7 +92,7 @@ function analyzeUrl(raw: string): { report: XrayReport | null; error: string | n
   const params: ParamAnalysis[] = [];
   for (const [key, value] of parsed.searchParams.entries()) {
     const lk = key.toLowerCase();
-    if (SENSITIVE_PARAM_NAMES.has(lk) || /^(ghp_|sk-|eyj)/i.test(value)) {
+    if (isSensitiveParam(key, value)) {
       params.push({
         key,
         value,

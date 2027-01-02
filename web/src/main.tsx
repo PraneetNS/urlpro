@@ -3,10 +3,10 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import "./styles.css";
 
-if ("serviceWorker" in navigator) {
+if (import.meta.env.PROD && "serviceWorker" in navigator) {
   window.addEventListener("load", () => {
     navigator.serviceWorker.register("/sw.js").catch(() => {
-      // Service worker registration is optional in non-HTTPS dev environments.
+      // Without it everything still works, except offline use.
     });
   });
 }

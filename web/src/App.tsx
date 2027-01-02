@@ -21,6 +21,7 @@ import { ReceiptHeader } from "./ui";
 import { describeLengthComparison, formatDisplayUrl } from "./urlDisplay";
 
 const XrayPage = lazy(() => import("./tools/XrayPage"));
+const PocketPage = lazy(() => import("./tools/PocketPage"));
 const ComparePage = lazy(() => import("./tools/ComparePage"));
 const StealthEditPage = lazy(() => import("./tools/StealthEditPage"));
 const QrStudioPage = lazy(() => import("./tools/QrStudioPage"));
@@ -97,6 +98,13 @@ export function App() {
     return (
       <Suspense fallback={toolFallback}>
         <XrayPage />
+      </Suspense>
+    );
+  }
+  if (path === "/tools/pocket" || path === "/tools/pocket/") {
+    return (
+      <Suspense fallback={toolFallback}>
+        <PocketPage />
       </Suspense>
     );
   }
@@ -490,6 +498,13 @@ function CreateLinkPage() {
             </p>
           </div>
 
+          {result.snapshot_skipped && (
+            <p className="rcpt-meta">
+              To keep what this page says, put it in a <a href="/tools/pocket">pocket receipt</a>.
+              That stays in your browser.
+            </p>
+          )}
+
           {result.warnings && result.warnings.length > 0 && (
             <div role="status" className="rcpt-notice-box">
               {result.warnings.map((warning) => (
@@ -504,7 +519,7 @@ function CreateLinkPage() {
       <section aria-label="Local browser tools" className="rcpt-card rcpt-form">
         <div className="rcpt-header rcpt-tight">
           <h2 className="rcpt-section-h2" style={{ margin: 0 }}>
-            Local tools (offline)
+            Private tools (work offline)
           </h2>
           <button
             type="button"
@@ -515,7 +530,11 @@ function CreateLinkPage() {
             Receipt drawer ({drawerItems.length} · {totalCharsSaved(drawerItems)} saved)
           </button>
         </div>
+        <p className="rcpt-meta">What you enter in these tools stays in your browser.</p>
         <div className="rcpt-actions" style={{ marginTop: 0 }}>
+          <a href="/tools/pocket" className="rcpt-btn">
+            Pocket receipt
+          </a>
           <a href="/tools/xray" className="rcpt-btn">
             Link X-ray
           </a>

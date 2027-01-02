@@ -59,7 +59,7 @@ flowchart LR
 ## Tech Stack
 
 - **Web**: React, TypeScript, Vite, installable PWA with Android `share_target`, served as static files by Nginx in production.
-- **API**: Python 3.12 (`uv`), FastAPI, Uvicorn, SQLAlchemy 2, Alembic (migrations `0001`–`0015`).
+- **API**: Python 3.12 (`uv`), FastAPI, Uvicorn, SQLAlchemy 2, Alembic (migrations `0001`–`0016`).
 - **Database**: PostgreSQL 17 with `pgvector`.
 - **Worker**: Python 3.12, `httpx`, `trafilatura`, linear `HTMLParser` in a killable subprocess, `difflib`, `rapidfuzz`, `fastembed` CPU embeddings.
 - **Proxy & Ops**: Caddy 2.9, Docker Compose, `pg_dump`/`pg_restore` with `openssl` AES-256 encryption, optional `rclone` off-site sync, structured JSON logs with token redaction, and webhook alerts.
@@ -74,6 +74,10 @@ flowchart LR
 - **Check without shortening**: `POST /api/check` evaluates URL and page risk through the hardened fetcher without creating a link and without fetching token URLs.
 - **Server-generated PNG preview cards**: `GET /api/links/{code}/card.png` renders a thermal-receipt PNG for changed public links; gated, blocked, and dismissed content never appears, and an owner's custom preview card takes priority.
 - **Owner controls, routing, pages & developer API**: Accounts (`/account`), destination edit logs, password/one-time-code gates, click caps, geo/language/device/split routing, bot-separated click stats (`/stats/{code}`), link pages (`/p/{slug}`), threat feeds, open-redirect blocking, custom domains with on-demand TLS, scoped API tokens, idempotency keys, QR codes (`/api/links/{code}/qr.svg`), and signed webhooks (`ShortTrace-Signature`).
+- **Private browser tools** (`/tools/*`): what you enter never reaches the server. They work offline, and the page's security policy (`connect-src 'none'`) stops them from contacting any server.
+  - **Pocket receipt**: packs a quote from any page, even one behind a sign-in, into the link itself. Whoever opens it can go to the live page with the quote highlighted, or paste today's text to see what changed. Includes a bookmark button.
+  - **Compare**: word-level differences plus a plain summary of changed prices, time limits, dates, negations and promises. No AI.
+  - **Link X-ray**, **QR studio** and the daily **Spot the Stealth Edit** puzzle.
 - **Protected admin & policies**: `/admin` (no default password; `ADMIN_TOKEN` required), `/privacy`, `/terms`, and configurable removal/abuse contact (`/api/info`).
 
 ---
@@ -131,17 +135,17 @@ See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for full server setup.
 
 ```bash
 cp .env.prod.example .env.prod
-# Fill real SITE_DOMAIN, POSTGRES_PASSWORD, ADMIN_TOKEN, REMOVAL_CONTACT_EMAIL, BOT_CONTACT_URL
+# Fill real SITE_DOMAIN, DATABASE_URL, DIRECT_DATABASE_URL, ADMIN_TOKEN, BACKUP_ENCRYPTION_KEY,
+# REMOVAL_CONTACT_EMAIL, BOT_CONTACT_URL
 docker compose --env-file .env.prod -f docker-compose.prod.yml up --build -d --scale api=2 --scale worker=2
 ```
 
-Encrypted backups and restore:
+Backups are made every day and encrypted when `BACKUP_ENCRYPTION_KEY` is set:
 
 ```bash
-export BACKUP_ENCRYPTION_KEY="your-strong-passphrase"
-./scripts/backup_db.sh
-./scripts/restore_db.sh --check ./backups/receipts_YYYYMMDDTHHMMSSZ.dump.enc
-./scripts/restore_db.sh --yes ./backups/receipts_YYYYMMDDTHHMMSSZ.dump.enc
+./scripts/backup_db.sh                                   # back up now
+./scripts/restore_db.sh --check receipts_….dump.enc      # test restore into a temporary database
+./scripts/restore_db.sh receipts_….dump.enc              # replace the live data, all or nothing
 ```
 
 ---

@@ -77,7 +77,29 @@ export function PrivacyPage() {
           <h2 className="rcpt-section-h2">Click counts</h2>
           <p className="rcpt-prose">
             ShortTrace keeps daily click totals, the referring site name, broad device type, and
-            when enabled a country code. Visitor IP addresses are never stored with clicks.
+            when enabled a country code. Visitor IP addresses are never stored with clicks. To stop
+            abuse, addresses are kept briefly in request counters and appear in short-lived server
+            logs.
+          </p>
+        </section>
+
+        <section>
+          <h2 className="rcpt-section-h2">Email alerts</h2>
+          <p className="rcpt-prose">
+            If you watch a link, we store your email address for that link and use it only for those
+            alerts. Every alert has an unsubscribe link.
+          </p>
+        </section>
+
+        <section>
+          <h2 className="rcpt-section-h2">What stays in your browser</h2>
+          <p className="rcpt-prose">
+            What you enter in the <a href="/tools/pocket">pocket receipt</a>, compare, X-ray and QR
+            tools is not sent to us. A pocket receipt holds its text in the link itself, so anyone
+            with the link can read it and we cannot remove it. Your list of recent links, puzzle
+            streak and theme are saved in this browser. The only cookies are for signing in, for
+            your theme, and for showing you the same version of a page again when a link&apos;s owner
+            runs an A/B test.
           </p>
         </section>
 

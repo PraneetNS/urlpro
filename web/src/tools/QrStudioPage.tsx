@@ -7,7 +7,8 @@ const INK = "#14213D";
 const PAPER = "#F5F0E6";
 
 function initialUrlFromQuery(): string {
-  const param = new URLSearchParams(window.location.search).get("url")?.trim();
+  // After "#", so that the address is not sent to the server.
+  const param = new URLSearchParams(window.location.hash.slice(1)).get("url")?.trim();
   return param || "https://shorttrace.example/Ab3xZ";
 }
 

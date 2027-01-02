@@ -6,17 +6,12 @@
     <meta name="theme-color" content="#14213D" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/png" href="/icon-192.png" />
+    <meta
+      name="description"
+      content="Short links that remember what the page said, and show what changed since."
+    />
     <title>ShortTrace</title>
-    <script>
-      (function () {
-        try {
-          var saved = localStorage.getItem("shorttrace-theme");
-          if (saved === "dark" || saved === "light") {
-            document.documentElement.dataset.theme = saved;
-          }
-        } catch (e) {}
-      })();
-    </script>
+    <script src="/theme.js"></script>
   </head>
   <body>
     <div id="root"></div>

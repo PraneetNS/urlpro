@@ -105,7 +105,7 @@ export default function ReceiptDrawer({
                   Receipt
                 </a>
                 <a
-                  href={`/tools/qr-studio?url=${encodeURIComponent(item.short_url)}`}
+                  href={`/tools/qr-studio#url=${encodeURIComponent(item.short_url)}`}
                   className="rcpt-btn"
                 >
                   QR card

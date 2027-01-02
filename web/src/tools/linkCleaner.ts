@@ -65,6 +65,39 @@ export function isTrackingParam(paramKey: string, hostname: string): boolean {
   return false;
 }
 
+const SENSITIVE_PARAM_NAMES = new Set([
+  "token",
+  "access_token",
+  "id_token",
+  "refresh_token",
+  "auth_token",
+  "session",
+  "session_id",
+  "sessionid",
+  "sid",
+  "key",
+  "api_key",
+  "apikey",
+  "secret",
+  "client_secret",
+  "password",
+  "passwd",
+  "pwd",
+  "auth",
+  "sig",
+  "signature",
+  "jwt",
+  "bearer",
+  "reset_token",
+  "magic_token",
+  "invite_token",
+]);
+
+/** True when a query parameter looks like a password, key or sign-in token. */
+export function isSensitiveParam(key: string, value: string): boolean {
+  return SENSITIVE_PARAM_NAMES.has(key.toLowerCase()) || /^(ghp_|sk-|eyj)/i.test(value);
+}
+
 function safeDecode(raw: string): string {
   try {
     return decodeURIComponent(raw);

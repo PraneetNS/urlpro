@@ -251,6 +251,7 @@ jobs:
           DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@pgbouncer:5432/receipts_prod
           DIRECT_DATABASE_URL: postgresql+psycopg://receipts_prod:prod-ci-strong-db-password-9876@db:5432/receipts_prod
           ADMIN_TOKEN: prod-ci-strong-admin-token-987654
+          BACKUP_ENCRYPTION_KEY: ci-backup-aes256-key-987654321
           REMOVAL_CONTACT_EMAIL: abuse@example.com
           BOT_CONTACT_URL: https://example.com/privacy
           API_WORKERS: "2"
@@ -283,7 +284,7 @@ jobs:
         run: |
           # Wait for the initial backup dump and worker boot queries to finish settling
           for i in $(seq 1 20); do
-            docker compose exec -T backup sh -c 'ls /backups/receipts_*.dump >/dev/null 2>&1' && break
+            docker compose exec -T backup sh -c 'ls /backups/receipts_*.dump* >/dev/null 2>&1' && break
             sleep 1
           done
           curl -fsS http://127.0.0.1:80/live | grep -q '"status":"live"'
@@ -410,6 +411,13 @@ jobs:
           curl -fsS http://127.0.0.1:80/privacy | grep -q '<title>ShortTrace</title>'
           curl -fsS http://127.0.0.1:80/terms | grep -q '<title>ShortTrace</title>'
           curl -fsS http://127.0.0.1:80/manifest.webmanifest | grep -q 'share_target'
+          curl -fsS http://127.0.0.1:80/theme.js | grep -q 'shorttrace-theme'
+          curl -fsS http://127.0.0.1:80/sw.js | grep -q '/tools/pocket'
+          # Tool pages may not contact anything. That is what "stays in your browser" rests on.
+          csp() { curl -fsSI "http://127.0.0.1:80$1" | grep -i '^content-security-policy:'; }
+          csp /tools/pocket | grep -q "connect-src 'none'"
+          csp /tools/compare | grep -q "connect-src 'none'"
+          csp / | grep -q "connect-src 'self'"
           curl -fsS http://127.0.0.1:80/ready | grep -q '"status":"ready"'
           curl -fsS http://127.0.0.1:80/api/info | grep -q 'abuse@example.com'
           curl -fsS -H "Authorization: Bearer ${ADMIN_TOKEN}" http://127.0.0.1:80/api/admin/metrics | grep -q '"jobs_pending"'
@@ -445,14 +453,12 @@ jobs:
           # The schedule makes its first backup by itself.
           for i in $(seq 30); do
             docker compose exec -T backup \
-              sh -c 'ls /backups/receipts_*.dump' && break
+              sh -c 'ls /backups/receipts_*.dump*' && break
             sleep 2
           done
-          docker compose exec -T backup sh -c 'ls /backups/receipts_*.dump'
+          docker compose exec -T backup sh -c 'ls /backups/receipts_*.dump*'
           docker compose exec -T worker test -r /backups
 
-          BACKUP_ENCRYPTION_KEY="ci-backup-aes256-key-987654321"
-          export BACKUP_ENCRYPTION_KEY
           backup_file=$(./scripts/backup_db.sh | tail -n 1)
           echo "Encrypted backup file: ${backup_file}"
           test "${backup_file##*.}" = "enc"
@@ -470,6 +476,16 @@ jobs:
             psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
             "CREATE TABLE later (link_id bigint REFERENCES links(id));"
           ./scripts/restore_db.sh --check "${backup_file}"
+          # A restore that fails halfway must leave the live data alone.
+          docker compose exec -T backup sh -c \
+            'head -c 2000 "/$1" > /backups/receipts_broken.dump.enc' _ "${backup_file}"
+          if ./scripts/restore_db.sh --yes receipts_broken.dump.enc; then
+            echo "ERROR: a broken backup was restored"
+            exit 1
+          fi
+          docker compose exec -T backup rm /backups/receipts_broken.dump.enc
+          docker compose exec -T db \
+            psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c "SELECT count(*) FROM later;"
           ./scripts/restore_db.sh --yes "${backup_file}"
           docker compose start worker
           restored=$(curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:80/${code}")

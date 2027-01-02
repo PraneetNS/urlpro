@@ -13,6 +13,7 @@
         X-Content-Type-Options "nosniff"
         X-Frame-Options "DENY"
         Referrer-Policy "strict-origin-when-cross-origin"
+        Strict-Transport-Security "max-age=31536000"
         -Server
     }
 
@@ -36,7 +37,7 @@
 
     # SPA routes and preview pages (/{code}+)
     @web {
-        path / /account /account/ /reset /reset/ /manage/* /stats/* /developer /developer/ /pages /pages/ /admin /admin/* /tools /tools/* /privacy /removal /terms /assets/* /favicon* /index.html /manifest.webmanifest /sw.js /icon-*.png /*+
+        path / /account /account/ /reset /reset/ /manage/* /stats/* /developer /developer/ /pages /pages/ /admin /admin/* /tools /tools/* /privacy /removal /terms /assets/* /favicon* /index.html /manifest.webmanifest /theme.js /sw.js /icon-*.png /*+
     }
     handle @web {
         reverse_proxy web:80
