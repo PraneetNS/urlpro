@@ -16,9 +16,16 @@ from worker.db import create_worker_engine
 from worker.hot_cache import CachePurger
 from worker.logging_utils import configure_structured_logging
 from worker.monitor import check_queue_and_uptime_alerts
-from worker.queue import claim_next_job, next_job_wakeup_seconds, process_job, prune_snapshots
+from worker.queue import (
+    claim_next_job,
+    next_job_wakeup_seconds,
+    process_job,
+    prune_finished_jobs,
+    prune_snapshots,
+)
 from worker.schedule import next_batch_boundary
 from worker.threats import parse_feeds_setting, update_due_feeds
+from worker.watch_alerts import dispatch_watcher_alerts
 
 configure_structured_logging("worker")
 logger = logging.getLogger("receipts.worker")
@@ -170,6 +177,9 @@ def run_worker(
                     pruned = prune_snapshots(engine)
                     if pruned:
                         logger.info("Pruned %s superseded snapshots.", pruned)
+                    old_jobs = prune_finished_jobs(engine)
+                    if old_jobs:
+                        logger.info("Pruned %s finished jobs.", old_jobs)
 
                 job = claim_next_job(
                     engine,
@@ -185,6 +195,13 @@ def run_worker(
                     )
                     purger.purge_link(engine, job.link_id)
                     _nudge_webhooks(wake_redis)
+                    # Sends whatever process_job could not, now or after an earlier check.
+                    dispatch_watcher_alerts(
+                        engine,
+                        link_id=job.link_id,
+                        confirmed_change_ids=[],
+                        on_failure=lambda message: alerts.notify("email_failed", message),
+                    )
                     logger.info(
                         "Processed job %s for link %s -> %s", job.id, job.link_id, outcome
                     )

@@ -9,6 +9,7 @@ import ssl
 import sys
 import time
 from collections.abc import Callable
+from email import policy
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
@@ -19,6 +20,9 @@ logger = logging.getLogger("receipts.api.mail")
 
 TIMEOUT_SECONDS = 15
 RETRY_DELAYS_SECONDS = (2, 10)
+# Python scrambles headers that do not fit on a line, and mail apps then ignore a long
+# List-Unsubscribe address. 998 is the limit in the standard.
+MAIL_POLICY = policy.default.clone(max_line_length=998)
 
 
 class Mailer:
@@ -80,7 +84,7 @@ class Mailer:
         headers: dict[str, str] | None = None,
     ) -> None:
         cfg = self._cfg
-        message = EmailMessage()
+        message = EmailMessage(policy=MAIL_POLICY)
         message["From"] = cfg.smtp_from
         message["To"] = to
         message["Subject"] = subject

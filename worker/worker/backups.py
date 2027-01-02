@@ -21,7 +21,7 @@ def find_backup_problem(
     allowed = timedelta(hours=interval_hours) + GRACE
     root = Path(folder)
     try:
-        ages = [_age(path, current) for path in root.glob("receipts_*.dump")]
+        ages = [_age(path, current) for path in root.glob("receipts_*.dump*")]
         if not ages:
             return "There is no database backup."
         if min(ages) > allowed:

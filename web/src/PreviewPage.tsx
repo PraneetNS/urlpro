@@ -140,7 +140,7 @@ export function PreviewPage({ code }: PreviewPageProps) {
     }
     setWatching(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/links/${encodeURIComponent(code)}/watch`, {
+      const res = await fetch(`${API_BASE_URL}${linkApi(code, "/watch")}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: trimmed }),
@@ -510,7 +510,7 @@ export function PreviewPage({ code }: PreviewPageProps) {
                   Watch this link
                 </h2>
                 <a
-                  href={`${API_BASE_URL}/api/links/${encodeURIComponent(data.code)}/feed.atom`}
+                  href={`${API_BASE_URL}${linkApi(data.code, "/feed.atom")}`}
                   className="rcpt-btn"
                 >
                   Atom feed

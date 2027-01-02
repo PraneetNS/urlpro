@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from pathlib import Path
 
 import pytest
 
@@ -132,3 +134,35 @@ def test_queue_monitor_fires_alerts_on_stale_backlog_and_failed_jobs() -> None:
     engine.dispose()
     assert set(events) == {"queue_stale_locks", "queue_backlog", "queue_failed_spike"}
     assert set(fired) == set(events)
+
+
+def test_old_failed_jobs_stop_raising_alerts() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import create_engine, text
+
+    from worker.monitor import check_queue_and_uptime_alerts
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE jobs (status TEXT, run_at TIMESTAMP, locked_at TIMESTAMP)"))
+        conn.execute(
+            text("INSERT INTO jobs (status, run_at) VALUES ('failed', :t)"),
+            [{"t": datetime.now(UTC) - timedelta(hours=30)}] * 20,
+        )
+    events = check_queue_and_uptime_alerts(engine, AlertNotifier(""), uptime_url="")
+    engine.dispose()
+    assert events == []
+
+
+@pytest.mark.parametrize("compose_file", ["docker-compose.yml", "docker-compose.prod.yml"])
+def test_compose_gives_the_worker_every_mail_setting(compose_file: str) -> None:
+    """Without these, the worker silently never emails the people who watch a link."""
+    root = Path(__file__).resolve().parents[2]
+    source = (root / "worker/worker/watch_alerts.py").read_text("utf-8")
+    needed = set(re.findall(r'environ\.get\("([A-Z_]+)"', source))
+    assert "SMTP_HOST" in needed
+    compose = (root / compose_file).read_text("utf-8")
+    worker = re.search(r"^  worker:\n(.*?)^  \w+:\n", compose, re.MULTILINE | re.DOTALL)
+    assert worker is not None
+    assert needed <= set(re.findall(r"^      ([A-Z_]+):", worker.group(1), re.MULTILINE))

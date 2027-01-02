@@ -118,6 +118,11 @@ def next_job_wakeup_seconds(
     return min(float(max_sleep_seconds), max(1.0, delta))
 
 
+PRUNE_BATCH = 5000
+COMPLETED_JOB_RETENTION = timedelta(days=7)
+FAILED_JOB_RETENTION = timedelta(days=30)
+
+
 def prune_snapshots_in_tx(conn: Connection, *, link_id: int | None = None) -> int:
     """Delete superseded snapshots, keeping:
     - the first accepted snapshot (per link_id, destination_rev)
@@ -178,19 +183,38 @@ def prune_snapshots_in_tx(conn: Connection, *, link_id: int | None = None) -> in
     if not delete_ids:
         return 0
 
-    placeholders = ", ".join(f":id_{i}" for i in range(len(delete_ids)))
-    del_params = {f"id_{i}": sid for i, sid in enumerate(delete_ids)}
-    result = conn.execute(
-        text(f"DELETE FROM snapshots WHERE id IN ({placeholders})"),
-        del_params,
-    )
-    return int(result.rowcount or len(delete_ids))
+    # PostgreSQL accepts at most 65,535 parameters in one statement.
+    for start in range(0, len(delete_ids), PRUNE_BATCH):
+        batch = delete_ids[start : start + PRUNE_BATCH]
+        placeholders = ", ".join(f":id_{i}" for i in range(len(batch)))
+        conn.execute(
+            text(f"DELETE FROM snapshots WHERE id IN ({placeholders})"),
+            {f"id_{i}": sid for i, sid in enumerate(batch)},
+        )
+    return len(delete_ids)
 
 
 def prune_snapshots(engine: Engine, *, link_id: int | None = None) -> int:
     """Prune superseded snapshots across one link or the whole database."""
     with engine.begin() as conn:
         return prune_snapshots_in_tx(conn, link_id=link_id)
+
+
+def prune_finished_jobs(engine: Engine, *, now: datetime | None = None) -> int:
+    """Delete old finished jobs. Every check of every link leaves one behind."""
+    current = now or datetime.now(UTC)
+    with engine.begin() as conn:
+        result = conn.execute(
+            text(
+                "DELETE FROM jobs WHERE (status = 'completed' AND run_at < :completed_before) "
+                "OR (status = 'failed' AND run_at < :failed_before)"
+            ),
+            {
+                "completed_before": current - COMPLETED_JOB_RETENTION,
+                "failed_before": current - FAILED_JOB_RETENTION,
+            },
+        )
+        return int(result.rowcount or 0)
 
 
 def claim_next_job(

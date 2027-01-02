@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Docker Compose for production: ./scripts/prod ps, ./scripts/prod logs -f api, ...
+# Set COMPOSE_FILE to use other Compose files, as CI does.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-env_file=()
-if [ -f .env.prod ]; then env_file=(--env-file .env.prod); fi
-exec docker compose "${env_file[@]}" -f docker-compose.prod.yml "$@"
+args=()
+if [ -f .env.prod ]; then args+=(--env-file .env.prod); fi
+if [ -z "${COMPOSE_FILE:-}" ]; then args+=(-f docker-compose.prod.yml); fi
+exec docker compose "${args[@]}" "$@"

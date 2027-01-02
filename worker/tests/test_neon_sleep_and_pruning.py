@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlalchemy import create_engine, text
 
 from worker.config import WorkerSettings
-from worker.queue import next_job_wakeup_seconds, prune_snapshots
+from worker.queue import next_job_wakeup_seconds, prune_finished_jobs, prune_snapshots
 
 
 def _setup_sqlite():
@@ -152,3 +153,45 @@ def test_prune_snapshots_keeps_first_latest_candidates_and_change_refs_only() ->
 
 def test_default_click_retention_is_30_days() -> None:
     assert WorkerSettings().click_event_retention_days == 30
+
+
+def test_prune_handles_more_rows_than_one_statement_allows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("worker.queue.PRUNE_BATCH", 3)
+    engine = _setup_sqlite()
+    t0 = datetime(2027, 1, 1, tzinfo=UTC)
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO links (id, code, target_url) VALUES (1, 'a', 'b')"))
+        conn.execute(
+            text(
+                "INSERT INTO snapshots (id, link_id, fetched_at, destination_rev, is_candidate) "
+                "VALUES (:id, 1, :ts, 0, 0)"
+            ),
+            [{"id": i, "ts": (t0 + timedelta(hours=i)).isoformat()} for i in range(1, 11)],
+        )
+    assert prune_snapshots(engine) == 8
+    with engine.connect() as conn:
+        left = conn.execute(text("SELECT id FROM snapshots ORDER BY id")).scalars().all()
+    assert left == [1, 10]
+
+
+def test_finished_jobs_are_deleted_after_a_while() -> None:
+    engine = _setup_sqlite()
+    now = datetime(2027, 1, 31, tzinfo=UTC)
+    rows = [("completed", 8), ("completed", 6), ("failed", 31), ("failed", 8), ("pending", 60)]
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO jobs (type, link_id, status, run_at, attempts) "
+                "VALUES ('recheck', :days, :status, :run_at, 0)"
+            ),
+            [
+                {"status": status, "days": days, "run_at": now - timedelta(days=days)}
+                for status, days in rows
+            ],
+        )
+    assert prune_finished_jobs(engine, now=now) == 2
+    with engine.connect() as conn:
+        left = conn.execute(text("SELECT link_id FROM jobs ORDER BY link_id")).scalars().all()
+    assert left == [6, 8, 60]

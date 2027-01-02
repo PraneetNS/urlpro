@@ -664,6 +664,9 @@ class LinkWatcher(Base):
     email: Mapped[str] = mapped_column(String(254), nullable=False)
     confirm_token_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
     unsubscribe_token_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    # Kept readable, unlike other tokens, because every alert email repeats it. All it can do is
+    # stop emails to an address this row already holds.
+    unsubscribe_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     confirmed: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
     unsubscribed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True

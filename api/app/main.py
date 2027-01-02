@@ -625,8 +625,9 @@ def create_app(
     def get_link_change_card_png(
         code: str,
         db: Annotated[Session, Depends(get_db)],
+        domain: str | None = None,
     ) -> Response:
-        link = load_link_or_404(db, code)
+        link = load_link_or_404(db, code, domain)
         if link.status in {"deleted", "blocked"} or link.disabled_at is not None:
             raise HTTPException(
                 status_code=status.HTTP_410_GONE,
@@ -1260,7 +1261,8 @@ def create_app(
                                 "View the receipt for before and after excerpts."
                             ),
                             host=host_name,
-                            image_url=f"{cfg.base_url.rstrip('/')}/api/links/{link.code}/card.png",
+                            image_url=f"{cfg.base_url.rstrip('/')}/api/links/{link.code}/card.png"
+                            + (f"?domain={link.host}" if link.host else ""),
                         ),
                         request,
                         link_id=link.id,

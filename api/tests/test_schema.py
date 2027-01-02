@@ -161,6 +161,7 @@ EXPECTED_TABLES: dict[str, set[str]] = {
         "link_id",
         "email",
         "confirm_token_hash",
+        "unsubscribe_token",
         "unsubscribe_token_hash",
         "confirmed",
         "unsubscribed_at",
@@ -185,6 +186,6 @@ def test_alembic_has_single_head_revision() -> None:
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
     assert len(heads) == 1
-    assert heads[0] == "0015_link_watchers"
+    assert heads[0] == "0016_watch_unsub_token"
     for rev in script.walk_revisions():
         assert len(rev.revision) <= 32, f"Revision ID exceeds VARCHAR(32): {rev.revision}"

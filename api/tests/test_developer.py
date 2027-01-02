@@ -116,6 +116,23 @@ def test_owner_controls_address_the_right_domain(env: Env, ada: TestClient) -> N
     assert env.client.get(f"{path}?domain=other.example").status_code == 404
 
 
+def test_watching_addresses_the_right_domain(env: Env, ada: TestClient) -> None:
+    _verify(env, ada)
+    for body in ({}, {"domain": HOST}):
+        ada.post("/api/links", json={"url": URL, "slug": "same-name", **body})
+    path = "/api/links/same-name"
+    ada.post(f"{path}/disable")
+    # The link of the same name on our own domain is disabled. This one is not.
+    feed = env.client.get(f"{path}/feed.atom?domain={HOST}")
+    assert feed.status_code == 200
+    assert f"https://app.rcpt.example/same-name+?domain={HOST}" in feed.text
+    assert env.client.get(f"{path}/feed.atom").status_code == 410
+    watch = {"email": "eve@example.com"}
+    # 503: this link may be watched, but the test server sends no email.
+    assert env.client.post(f"{path}/watch?domain={HOST}", json=watch).status_code == 503
+    assert env.client.post(f"{path}/watch", json=watch).status_code == 410
+
+
 def test_only_one_account_can_verify_a_domain(env: Env, ada: TestClient) -> None:
     bob = env.signed_in("bob@example.com")
     # Asking first does not reserve the name.

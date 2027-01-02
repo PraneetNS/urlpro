@@ -30,6 +30,11 @@ def test_current_backups_are_fine(tmp_path: Path) -> None:
     assert _problem(tmp_path, offsite=True) is None
 
 
+def test_encrypted_backups_count(tmp_path: Path) -> None:
+    _file(tmp_path, "receipts_new.dump.enc", 2)
+    assert _problem(tmp_path) is None
+
+
 def test_missing_and_stale_backups_are_reported(tmp_path: Path) -> None:
     # An unfinished dump is not a backup.
     _file(tmp_path, ".partial", 0)

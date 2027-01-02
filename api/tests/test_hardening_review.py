@@ -450,6 +450,19 @@ def test_watch_resubscribe_preserves_confirmed_old_unsubscribe_and_same_response
         assert w.unsubscribed_at is not None
 
 
+def test_old_unsubscribe_link_works_after_leaving_and_coming_back() -> None:
+    client, sf, mailer = _make_env()
+    _seed_link(sf, code="wat9005")
+    unsub = re.compile(r"/api/watch/unsubscribe\?token=([A-Za-z0-9_-]+)")
+
+    client.post("/api/links/wat9005/watch", json={"email": "bob@example.com"})
+    first = unsub.search(mailer.sent[0][2]).group(1)
+    client.post(f"/api/watch/unsubscribe?token={first}")
+    client.post("/api/links/wat9005/watch", json={"email": "bob@example.com"})
+    assert unsub.search(mailer.sent[1][2]).group(1) == first
+    assert client.post(f"/api/watch/unsubscribe?token={first}").status_code == 200
+
+
 def test_watch_limits_confirmation_emails_per_recipient_across_ips() -> None:
     client, sf, mailer = _make_env()
     _seed_link(sf, code="wat9004")

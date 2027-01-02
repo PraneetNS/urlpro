@@ -236,6 +236,21 @@ def test_outage_is_retried_then_reported_without_private_details() -> None:
     assert b"ada@" not in alerts[0] and b"secret" not in alerts[0]
 
 
+def test_long_headers_are_sent_as_written(mailbox: Mailbox) -> None:
+    mailer = Mailer(
+        Settings(
+            smtp_host="127.0.0.1",
+            smtp_port=mailbox.port,
+            smtp_security="none",
+            smtp_from="ShortTrace <no-reply@rcpt.example>",
+        ),
+        AlertNotifier(),
+    )
+    url = f"<https://rcpt.example/api/watch/unsubscribe?token={'x' * 43}>"
+    assert mailer.send(ADA, "Hi", "Hello ₹", headers={"List-Unsubscribe": url})
+    assert mailbox.messages[-1]["List-Unsubscribe"] == url
+
+
 def test_header_injection_is_refused(mailbox: Mailbox) -> None:
     mailer, _alerts, _waits = _mailer(
         smtp_host="127.0.0.1", smtp_port=mailbox.port, smtp_security="none"

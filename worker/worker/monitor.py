@@ -11,6 +11,8 @@ from sqlalchemy.engine import Engine
 
 from worker.alerts import AlertNotifier
 
+FAILED_JOB_WINDOW = timedelta(hours=24)
+
 
 def check_queue_and_uptime_alerts(
     engine: Engine,
@@ -39,7 +41,9 @@ def check_queue_and_uptime_alerts(
         )
         failed_count = int(
             conn.execute(
-                text("SELECT count(*) FROM jobs WHERE status = 'failed'")
+                # Recent ones only. A total would keep alerting about problems long gone.
+                text("SELECT count(*) FROM jobs WHERE status = 'failed' AND run_at >= :since"),
+                {"since": current - FAILED_JOB_WINDOW},
             ).scalar_one()
         )
         oldest_pending = conn.execute(
@@ -71,7 +75,7 @@ def check_queue_and_uptime_alerts(
         triggered.append("queue_failed_spike")
         alerts.notify(
             "queue_failed_spike",
-            f"Job queue has {failed_count} failed jobs (threshold {max_failed_jobs}).",
+            f"{failed_count} jobs failed in the last 24 hours (threshold {max_failed_jobs}).",
         )
 
     target_url = (
